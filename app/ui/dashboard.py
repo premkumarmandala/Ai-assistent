@@ -4,18 +4,22 @@ import logging
 import platform
 import sys
 import threading
+import time
+from pathlib import Path
 
 from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import Qt, Signal, qVersion
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
-                               QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+                               QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow,
+                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app.ai import providers
 from app.audio import pipeline
 from app.audio.capture import DEFAULT_DEVICE, LOOPBACK, MIC, NO_DEVICE, list_devices
 from app.audio.transcriber import LANGUAGES, MODELS
+from app.kb.documents import SUPPORTED
+from app.kb.store import MIN_SCORE
 from app.settings import HOTKEY_LABELS, LOG_DIR, MODELS_DIR
 from app.ui.overlay import AI_TEXT, AUDIO_TEXT, CAPTURE_TEXT
 from app.ui.theme import apply_theme, set_pill
@@ -25,9 +29,15 @@ log = logging.getLogger(__name__)
 
 PAGES = ["Dashboard", "Live Assistant", "Knowledge Base", "Meeting History", "Settings"]
 AI_PRIVACY_NOTICE = (
-    "With a cloud provider (Gemini, OpenAI, custom), the recent meeting transcript and your context notes are "
-    "sent to that provider to generate answers. Ollama runs on this computer and keeps everything local. "
+    "With a cloud provider (Gemini, OpenAI, custom), the recent meeting transcript, your context notes and the "
+    "document passages that match a question are sent to that provider to generate answers. Ollama runs on this "
+    "computer and keeps everything local. "
     "API keys are stored in Windows Credential Manager, never in the settings file.")
+KB_NOTICE = (
+    "Documents are read and indexed on this computer by a local model (multilingual-e5-small, about 490 MB, "
+    f"downloaded once to {MODELS_DIR}). When a question is answered, only the few passages that match it are sent "
+    "to the AI service with the question. The knowledge base keeps the extracted text, not the files: removing a "
+    "document here never deletes the file.")
 CAPTURE_NOTICE = (
     "Capture exclusion asks Windows (WDA_EXCLUDEFROMCAPTURE) to leave the assistant window out of screen "
     "captures. It is not a security boundary and is not guaranteed: some capture methods, display drivers, "
@@ -84,11 +94,13 @@ def _page(title, subtitle):
 class Dashboard(QMainWindow):
     hotkeys_changed = Signal()  # user edited shortcuts; main re-registers them
     _background_done = Signal(object, object)  # callback, result (or exception) from _in_background
+    _kb_progress = Signal(str, int, int)  # message, done, total (0 = unknown) while indexing
 
-    def __init__(self, settings, overlay, live, assistant):
+    def __init__(self, settings, overlay, live, assistant, kb):
         super().__init__()
-        self.settings, self.overlay, self.live, self.assistant = settings, overlay, live, assistant
-        self._background_done.connect(self._run_callback)  # bound method: runs on the UI thread
+        self.settings, self.overlay, self.live, self.assistant, self.kb = settings, overlay, live, assistant, kb
+        self._background_done.connect(self._run_callback)  # bound methods: run on the UI thread
+        self._kb_progress.connect(self._on_kb_progress)
         self.tray = None  # set by main when a system tray exists
         self._tray_hint_shown = False
         self._overlay_buttons, self._audio_pills, self._audio_labels = [], [], []
@@ -113,7 +125,7 @@ class Dashboard(QMainWindow):
         panel_lay.setContentsMargins(0, 0, 0, 8)
         panel_lay.addWidget(QLabel("AI Meeting Assistant", objectName="appTitle"))
         panel_lay.addWidget(self.sidebar)
-        panel_lay.addWidget(_label("  Phase 3 preview", muted=True))
+        panel_lay.addWidget(_label("  Phase 4 preview", muted=True))
         root = QWidget()
         root_lay = QHBoxLayout(root)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -257,9 +269,48 @@ class Dashboard(QMainWindow):
         return page
 
     def _knowledge_page(self):
-        page, lay = _page("Knowledge Base", "Upload PDF, DOCX and PPTX files and search them during meetings. "
-                                            "Arrives in Phase 4.")
+        page, lay = _page("Knowledge Base", "Add your resume, project documents and slides. When a question is "
+                                            "answered, the passages that match it are given to the AI, and the "
+                                            "answer names the files it used.")
+        card, cl = _card("Documents")
+        self.kb_add = QPushButton("Add files...", objectName="primary")
+        self.kb_add.clicked.connect(self._add_documents)
+        self.kb_remove = QPushButton("Remove selected")
+        self.kb_remove.clicked.connect(self._remove_documents)
+        row = QHBoxLayout()
+        row.addWidget(self.kb_add)
+        row.addWidget(self.kb_remove)
+        row.addStretch()
+        cl.addLayout(row)
+        self.kb_progress = QProgressBar(textVisible=False, maximumHeight=8, visible=False)
+        self.kb_status = _label(muted=True)
+        self.kb_status.setTextFormat(Qt.RichText)  # always escaped: file names may contain & or <
+        cl.addWidget(self.kb_progress)
+        cl.addWidget(self.kb_status)
+        self.kb_list = QTreeWidget(rootIsDecorated=False, minimumHeight=180,
+                                   selectionMode=QAbstractItemView.ExtendedSelection)
+        self.kb_list.setHeaderLabels(["Name", "Type", "Pages / slides", "Passages", "Added"])
+        cl.addWidget(self.kb_list)
+        use = QCheckBox("Use these documents when answering questions",
+                        checked=self.settings.get("kb/use_in_answers"))
+        use.toggled.connect(lambda on: self.settings.set("kb/use_in_answers", on))
+        cl.addWidget(use)
+        cl.addWidget(_label(f"Supported: {', '.join(e[1:].upper() for e in SUPPORTED)}. Scanned PDFs (images of "
+                            "text) and password-protected files can't be read. " + KB_NOTICE, muted=True))
+        lay.addWidget(card)
+
+        card, cl = _card("Try a search")
+        self.kb_query = QLineEdit(placeholderText="Type a question, e.g. What does the Business plan cost?")
+        self.kb_query.returnPressed.connect(self._search_documents)
+        search = QPushButton("Search")
+        search.clicked.connect(self._search_documents)
+        cl.addWidget(_row(self.kb_query, search))
+        self.kb_results = _label()
+        self.kb_results.setTextFormat(Qt.RichText)
+        cl.addWidget(self.kb_results)
+        lay.addWidget(card)
         lay.addStretch()
+        self._refresh_documents()
         return page
 
     def _history_page(self):
@@ -400,6 +451,91 @@ class Dashboard(QMainWindow):
                 combo.addItem(f"{saved} (not connected)", saved)
             combo.setCurrentIndex(combo.findData(saved))
             combo.blockSignals(False)
+
+    # ---------- knowledge base ----------
+    def _refresh_documents(self):
+        self.kb_list.clear()
+        for doc in self.kb.documents():
+            pages = str(doc["parts"]) if doc["kind"] in ("PDF", "PowerPoint") else "-"
+            added = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc["added"]))
+            item = QTreeWidgetItem([doc["name"], doc["kind"], pages, str(doc["passages"]), added])
+            item.setData(0, Qt.UserRole, doc["id"])
+            item.setToolTip(0, doc["path"])
+            self.kb_list.addTopLevelItem(item)
+        self.kb_list.resizeColumnToContents(0)
+        if not self.kb_list.topLevelItemCount():
+            self.kb_status.setText("No documents yet. Click Add files... to add some.")
+
+    def _add_documents(self):
+        patterns = " ".join(f"*{ext}" for ext in SUPPORTED)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add documents", "", f"Documents ({patterns})")
+        if not paths:
+            return
+        self.kb_add.setEnabled(False)
+        self.kb_remove.setEnabled(False)
+        self._on_kb_progress("Starting...", 0, 0)
+        self.kb_progress.setVisible(True)
+
+        def work():
+            results = []
+            for n, path in enumerate(paths, 1):
+                prefix, name = (f"({n}/{len(paths)}) " if len(paths) > 1 else ""), Path(path).name
+                try:
+                    doc = self.kb.add(path, lambda text, done, total: self._kb_progress.emit(prefix + text, done,
+                                                                                             total))
+                    results.append(f"\u2713 {name}: {doc['passages']} passages")
+                except ValueError as e:
+                    results.append(f"\u2717 {name}: {e}")
+                except Exception as e:
+                    log.exception("Could not add a document")
+                    results.append(f"\u2717 {name}: {type(e).__name__}: {e}")
+            return results
+
+        self._in_background(work, self._documents_added)
+
+    def _on_kb_progress(self, text, done, total):
+        self.kb_status.setText(html.escape(text))
+        self.kb_progress.setRange(0, total)  # 0..0 = busy animation
+        self.kb_progress.setValue(done)
+
+    def _documents_added(self, results):
+        self.kb_add.setEnabled(True)
+        self.kb_remove.setEnabled(True)
+        self.kb_progress.setVisible(False)
+        self._refresh_documents()
+        lines = results if isinstance(results, list) else [f"\u2717 {results}"]
+        self.kb_status.setText("<br>".join(html.escape(line) for line in lines))
+
+    def _remove_documents(self):
+        items = self.kb_list.selectedItems()
+        if not items:
+            self.kb_status.setText("Select one or more documents in the list first.")
+            return
+        for item in items:
+            self.kb.remove(item.data(0, Qt.UserRole))
+        self._refresh_documents()
+        self.kb_status.setText(f"Removed {len(items)} document(s) from the knowledge base (the files are kept).")
+
+    def _search_documents(self):
+        query = self.kb_query.text().strip()
+        if not query:
+            return
+        if not self.kb.documents():
+            self.kb_results.setText("Add documents first.")
+            return
+        self.kb_results.setText("Searching... (the first search loads the model)")
+        self._in_background(lambda: self.kb.search(query, k=5, min_score=0), self._show_search)
+
+    def _show_search(self, hits):
+        if isinstance(hits, Exception):
+            self.kb_results.setText(f"Search failed: {html.escape(str(hits))}")
+            return
+        rows = []
+        for hit in hits:
+            used = "used in answers" if hit.score >= MIN_SCORE else "too weak: not given to the AI"
+            rows.append(f"<b>{html.escape(hit.source)}</b> &nbsp;<span style='color:gray'>match {hit.score:.2f} "
+                        f"({used})</span><br>{html.escape(hit.text[:300])}")
+        self.kb_results.setText("<br><br>".join(rows))
 
     # ---------- AI service ----------
     def _in_background(self, work, done):

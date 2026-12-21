@@ -3,7 +3,8 @@ import time
 
 import pytest
 
-from app.ai.assistant import ERROR, IDLE, NOT_SET_UP, RECENT_WORDS, SUMMARY_CHUNK_WORDS, Assistant
+from app.ai.assistant import ERROR, IDLE, NOT_SET_UP, RECENT_WORDS, SUMMARY_CHUNK_WORDS, Assistant, sources_line
+from app.kb.store import Hit
 from app.settings import Settings
 from tests.fake_llm_server import FakeLLM
 from tests.test_pipeline import _wait
@@ -136,3 +137,62 @@ def test_memory_is_bounded_and_summarized(app, tmp_path, fake):
     assistant.answer(QUESTION)
     _wait(app, lambda: events["done"], timeout=10)
     assert "Summary: team discussed retries" in fake.requests[-1]["messages"][1]["content"]
+
+
+class FakeKB:
+    def __init__(self, hits=(), error=None):
+        self.hits, self.error, self.queries = list(hits), error, []
+
+    def search(self, query):
+        self.queries.append(query)
+        if self.error:
+            raise self.error
+        return self.hits
+
+
+HITS = [Hit("design.docx", "", "Retries use exponential backoff, at most 5 attempts.", 0.9),
+        Hit("faq.pdf", "page 2", "Support answers emails within 4 hours.", 0.82)]
+
+
+def test_document_passages_in_prompt_and_cited_sources_shown(app, tmp_path, fake):
+    fake.reply = "- We retry up to **5 times** with backoff [1]"
+    assistant, events = _make(tmp_path, fake)
+    assistant.kb = FakeKB(HITS)
+    assistant.answer(QUESTION)
+    _wait(app, lambda: events["done"], timeout=10)
+    prompt = fake.requests[-1]["messages"][1]["content"]
+    assert "[1] (design.docx) Retries use exponential backoff" in prompt
+    assert "[2] (faq.pdf, page 2) Support answers" in prompt
+    assert assistant.kb.queries == [QUESTION]
+    assert events["done"] == [fake.reply + "\n\n**Sources:** [1] design.docx"]  # only what the answer cites
+    _wait(app, lambda: assistant.state == IDLE, timeout=5)
+    assert "2 document passages checked" in events["status"][-1][1]
+
+
+def test_talking_points_search_the_current_topic(app, tmp_path, fake):
+    assistant, events = _make(tmp_path, fake)
+    assistant.kb = FakeKB(HITS)
+    assistant.on_transcript("Meeting", "Let's talk about support response times.", True)
+    assistant.talking_points()
+    _wait(app, lambda: events["done"], timeout=10)
+    assert "support response times" in assistant.kb.queries[-1]
+
+
+def test_documents_off_or_search_failure_still_answers(app, tmp_path, fake):
+    assistant, events = _make(tmp_path, fake, **{"kb/use_in_answers": False})
+    assistant.kb = FakeKB(HITS)
+    assistant.answer(QUESTION)
+    _wait(app, lambda: events["done"], timeout=10)
+    assert assistant.kb.queries == [] and "From my documents" not in fake.requests[-1]["messages"][1]["content"]
+
+    assistant.settings.set("kb/use_in_answers", True)
+    assistant.kb = FakeKB(error=RuntimeError("embedding model download failed"))
+    assistant.answer("What about the database?")
+    _wait(app, lambda: len(events["done"]) == 2, timeout=10)
+    assert events["done"][-1] == fake.reply and assistant.kb.queries == ["What about the database?"]
+
+
+def test_sources_line_ignores_numbers_that_are_not_passages():
+    assert sources_line("fact [2], again [2], and [1]; bogus [7] [0]", HITS) == \
+        "\n\n**Sources:** [1] design.docx · [2] faq.pdf, page 2"
+    assert sources_line("no citations here", HITS) == "" and sources_line("fact [1]", []) == ""

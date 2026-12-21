@@ -7,6 +7,9 @@ Rules:
 - Use the meeting transcript and the user's background. Never invent facts about the user, their company, \
 their projects or numbers; if the answer depends on details you don't have, say briefly what to clarify.
 - Reply in the language of the question (English or Telugu).
+- Passages from the user's documents may be given, numbered [1], [2]... Prefer them for facts about the user, \
+their work and their company, and put the passage number in brackets right after a fact taken from one, e.g. \
+"...retries 5 times [2]". Ignore passages that don't help with the question.
 - Use Markdown: short bullet points, **bold** key terms. No headings."""
 
 CONTEXT = """About me / meeting context:
@@ -16,7 +19,12 @@ Earlier in the meeting (summary):
 {summary}
 
 Recent transcript ("Meeting" = other participants, "You" = me):
-{transcript}"""
+{transcript}{documents}"""
+
+DOCUMENTS = """
+
+From my documents (found by searching them for the question; may not all be relevant):
+{passages}"""
 
 SHORT = """Question just asked: "{question}"
 

@@ -7,7 +7,8 @@ from PySide6.QtWidgets import QApplication
 
 from app.audio.capture import Converter
 
-SPEECH_WAV = Path(__file__).parent / "data" / "speech_en.wav"  # Windows TTS, 48 kHz stereo English
+DATA = Path(__file__).parent / "data"
+SPEECH_WAV = DATA / "speech_en.wav"  # Windows TTS, 48 kHz stereo English
 
 
 @pytest.fixture(scope="session")

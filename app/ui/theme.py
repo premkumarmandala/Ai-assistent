@@ -44,6 +44,11 @@ QListWidget#questionList { background: $base; border: 1px solid $border; border-
 QListWidget#questionList::item { padding: 4px; border-bottom: 1px solid $border; }
 QListWidget#questionList::item:hover { background: $alt; }
 QListWidget#questionList::item:selected { background: $accent; color: white; }
+QTreeWidget { background: $base; border: 1px solid $border; border-radius: 6px; outline: 0; }
+QTreeWidget::item { padding: 4px 2px; }
+QTreeWidget::item:selected { background: $accent; color: white; }
+QHeaderView::section { background: $alt; color: $muted; border: none; border-bottom: 1px solid $border;
+    padding: 4px 6px; }
 QToolButton#overlayButton { border: none; padding: 2px 7px; font-size: 13px; }
 QToolButton#overlayButton:hover { background: $alt; border-radius: 4px; }
 """)

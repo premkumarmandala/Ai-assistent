@@ -4,6 +4,7 @@ PyAudioWPatch==0.2.12.9     # WASAPI microphone + loopback capture
 nvidia-cublas-cu12==12.9.2.10  # GPU transcription (~750 MB). Optional: without it the app uses the CPU
 openai==3.74.1              # one client for every OpenAI-compatible AI service (Gemini, OpenAI, Ollama, custom)
 keyring==25.7.0             # API keys in Windows Credential Manager
+pypdf==7.4.2               # PDF text for the knowledge base (Word / PowerPoint are read with the standard library)
 
 # tests only
 pytest>=9

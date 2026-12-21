@@ -8,8 +8,10 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from app.ai.assistant import Assistant
-from app.audio.pipeline import LiveTranscriber
-from app.settings import APP_NAME, LOG_DIR, MODELS_DIR, Settings
+from app.audio.pipeline import LOADING, LiveTranscriber
+from app.kb.embedder import Embedder
+from app.kb.store import KnowledgeBase
+from app.settings import APP_NAME, KB_PATH, LOG_DIR, MODELS_DIR, Settings
 from app.ui.dashboard import Dashboard
 from app.ui.overlay import Overlay
 from app.ui.theme import apply_theme
@@ -63,7 +65,9 @@ def main():
     live = LiveTranscriber(MODELS_DIR)
     live.transcript.connect(overlay.show_transcript)
     live.status.connect(overlay.show_audio_status)
-    assistant = Assistant(settings)
+    kb = KnowledgeBase(KB_PATH, lambda: Embedder(MODELS_DIR))
+    live.status.connect(lambda state, _: state == LOADING and kb.preload())  # ready before the first question
+    assistant = Assistant(settings, kb)
     live.transcript.connect(assistant.on_transcript)
     assistant.question_detected.connect(overlay.add_question)
     assistant.suggestion.connect(overlay.show_suggestion)
@@ -72,7 +76,7 @@ def main():
     overlay.more_button.clicked.connect(assistant.more_detail)
     overlay.points_button.clicked.connect(assistant.talking_points)
     overlay.stop_ai_button.clicked.connect(assistant.stop)
-    dashboard = Dashboard(settings, overlay, live, assistant)
+    dashboard = Dashboard(settings, overlay, live, assistant, kb)
 
     hotkeys = HotkeyManager()
     app.installNativeEventFilter(hotkeys)

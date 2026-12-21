@@ -1,9 +1,10 @@
-# AI Meeting Assistant (Windows) — Phase 3
+# AI Meeting Assistant (Windows) — Phase 4
 
 A personal assistant for Windows that sits beside Zoom, Google Meet and Microsoft Teams.
 - **Capture exclusion:** the floating assistant window asks Windows to leave it out of screen captures. When you share your entire screen, participants should see what is behind it, not the assistant.
 - **Live transcription (Phase 2):** the app transcribes your microphone ("You") and the meeting audio ("Meeting") on your own laptop.
 - **AI answers (Phase 3):** questions asked in the meeting are detected, and a short answer you can say streams into the assistant. You choose the AI service: Google Gemini, OpenAI, Ollama (local) or any OpenAI-compatible service.
+- **Knowledge base (Phase 4):** add your resume, project documents and slides (PDF, DOCX, PPTX). Answers use the passages that match each question and name the file and page they came from.
 
 > **Capture exclusion is a request, not a guarantee.** It relies on the documented Windows API
 > `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`. It is not a security boundary.
@@ -16,19 +17,22 @@ A personal assistant for Windows that sits beside Zoom, Google Meet and Microsof
 |---|---|
 | 1. UI, floating assistant, shortcuts, capture exclusion | Done. Verified in Zoom by the user on 2026-12-21 |
 | 2. Audio capture, voice detection, live transcription | **Done: waiting for your test** ([checklist](#phase-2-checklist-your-test)) |
-| 3. AI answers, question detection, configurable AI services | **Done: waiting for your test** ([checklist](#phase-3-checklist-your-test)) |
-| 4–6. Knowledge base, meeting history, installer | Not started ([Roadmap](#roadmap)) |
+| 3. AI answers, question detection, configurable AI services | Done. Verified by the user on 2026-12-21 (answers showing) |
+| 4. Knowledge base: documents, local embeddings, search, source references | **Done: waiting for your test** ([checklist](#phase-4-checklist-your-test)) |
+| 5–6. Meeting history, installer | Not started ([Roadmap](#roadmap)) |
 
 **Privacy:**
 - Audio never leaves the laptop. Transcription runs locally. After the one-time model download from Hugging Face it works offline.
-- **With a cloud AI service (Gemini, OpenAI, custom), the recent meeting transcript and your "About me" notes are sent to that service** to generate answers. Ollama runs on this computer and keeps everything local.
+- **With a cloud AI service (Gemini, OpenAI, custom), the recent meeting transcript, your "About me" notes and the document passages that match a question are sent to that service** to generate answers. Ollama runs on this computer and keeps everything local.
+- Documents are read and indexed on the laptop by a local model. Whole documents are never uploaded.
 - API keys are stored in **Windows Credential Manager**, never in the settings file, the log or the screen.
 
 ## Requirements
 - Windows 10 version 2004 (build 19041) or later. Developed on Windows 11 build 26300.
 - Python 3.12 (64-bit)
 - Optional: an NVIDIA GPU for fast transcription. It was developed on an RTX 3050 Laptop with 4 GB. Without one, the app uses the CPU.
-- About 4 GB of disk space on the project drive: about 2.5 GB of Python packages and 0.5–3 GB per speech model.
+- About 4.5 GB of disk space on the project drive: about 2.5 GB of Python packages, 0.5–3 GB per speech model and 0.5 GB for the document search model.
+- Memory: the document search model uses about 0.75 GB of RAM once you have documents.
 
 ## Install
 ```powershell
@@ -62,6 +66,40 @@ py -3.12 -m venv .venv
 
 You can change them under **Settings → Global keyboard shortcuts**. Each one shows **Active** or **Not active**. A shortcut is not active when another app already uses it; hover over the status to see why.
 On the development machine, Ctrl+Alt+M and Ctrl+Alt+S were already taken by other apps.
+
+## Knowledge base (Phase 4)
+### Add documents
+1. Go to **Knowledge Base** and click **Add files...**. You can pick several files at once.
+2. Wait for the progress bar. The **first time** it downloads the search model (about 490 MB, once). After that, a 100-page PDF takes about 10 seconds.
+3. Each file shows ✓ with its number of passages, or ✗ with the reason it couldn't be read.
+4. Type a question under **Try a search** to see which passages match.
+   - The score shows how close the match is.
+   - "used in answers" means the passage would be given to the AI.
+
+Good documents to add: your resume, project and design documents, presentation slides (speaker notes are included), product FAQs.
+
+### How it works
+- **Reading:**
+  - **PDF** text page by page.
+  - **Word** text including tables.
+  - **PowerPoint** slides in show order, with speaker notes.
+  - **TXT / MD**.
+- **Passages:** each document is split into passages of about 400 characters, keeping paragraphs whole.
+- **Embeddings:**
+  - Each passage is turned into a vector on this laptop by **multilingual-e5-small** (MIT licence, CPU).
+  - It understands English and Telugu, so a Telugu question can find an English passage.
+- **Search:**
+  - When a question is answered, it is compared with every passage (exact cosine similarity, about 10 ms).
+  - Up to **4 passages** that score at least **0.80** are given to the AI, numbered [1]–[4].
+  - **Talking points** search for the current topic of the meeting.
+- **Source references:**
+  - The AI puts [n] after facts taken from a passage.
+  - The assistant adds a line such as **Sources: [1] faq.pdf, page 2 · [2] pitch.pptx, slide 3**.
+  - Only passages the answer actually cites are listed.
+- **Managing documents:**
+  - **Remove selected** deletes the document's text and vectors from the knowledge base. Your original file is never touched.
+  - Adding a changed version of the same file replaces the old one. Adding an identical copy is refused.
+- **Turning it off:** clear **Use these documents when answering questions** to answer without documents.
 
 ## AI answers (Phase 3)
 ### Set up an AI service
@@ -158,6 +196,8 @@ Go to **Settings → AI service**:
 - Log: `%LOCALAPPDATA%\AIMeetingAssistant\app.log` (rotates at 1 MB, 3 backups). Transcript text is never logged.
 - Speech models: `d:\Ai-assistent\models`
 - API keys: Windows Credential Manager, under the `AIMeetingAssistant` entries. AI prompts and answers are never logged.
+- Knowledge base: `%LOCALAPPDATA%\AIMeetingAssistant\knowledge.db` (SQLite: extracted text and vectors, not your files). Delete it to start over.
+- Document search model: `d:\Ai-assistent\models` (multilingual-e5-small, about 490 MB)
 
 ## Project structure
 ```
@@ -173,7 +213,11 @@ app/
     providers.py        provider presets, keys in Credential Manager, OpenAI-compatible client, readable errors
     questions.py        question detection (English + Telugu)
     prompts.py          answer / detail / talking-points / summary prompts
-    assistant.py        transcript -> questions -> streamed answers; memory with rolling summary
+    assistant.py        transcript -> questions -> (document search) -> streamed answers with sources; memory
+  kb/                   knowledge base (no Qt UI code)
+    documents.py        text from PDF (pypdf), DOCX / PPTX (standard library), TXT / MD; passage splitting
+    embedder.py         multilingual-e5-small on the CPU (onnxruntime), offline after the first download
+    store.py            SQLite documents + passages + vectors; add / remove / search
   win/                  Windows integration (ctypes, no pywin32)
     capture.py          Set/GetWindowDisplayAffinity, build check, error messages
     capture_selftest.py screenshot-based exclusion self-test
@@ -189,6 +233,8 @@ tests/
   test_audio_devices.py                       real mic / loopback hardware
   test_questions.py  test_ai_providers.py  test_assistant.py   Phase 3 (no real API key needed)
   fake_llm_server.py                          local OpenAI-compatible test server (streaming, errors)
+  test_documents.py  test_knowledge_base.py   Phase 4 (real embedding model)
+  data/kb_design.docx kb_faq.pdf kb_pitch.pptx   test documents made with Word / PowerPoint (fictional content)
   e2e_external.py                             external check against the running app
   data/speech_en.wav                          English test sentence (Windows text-to-speech)
 ```
@@ -199,6 +245,36 @@ The tests need a real, unlocked Windows desktop. They do not work in headless CI
 .venv\Scripts\python.exe -m pytest tests -v
 $env:AUDIO_E2E="1"; .venv\Scripts\python.exe -m pytest tests\test_audio_devices.py -v   # plays a sentence aloud
 ```
+
+### Phase 4 test results (2026-12-21)
+**pytest: 116 passed, 1 skipped** (whole suite). These tests run the real embedding model and real Word, PDF and PowerPoint files, without a real AI service.
+
+- **Reading documents:**
+  - The Word text includes its table.
+  - The PDF has page numbers.
+  - PowerPoint slides come in show order, even when the slide files are numbered differently, and include their speaker notes.
+  - TXT / MD (Telugu text too).
+  - Readable errors for: an old .doc file, a damaged file, an empty file, a scanned PDF and a password-protected PDF.
+  - Passages keep paragraphs whole and overlap where a long paragraph is split.
+- **Search** (8 questions over the 3 test documents): every one found the right file and page / slide first.
+  - This includes the Word table ("Who owns the ledger service?") and a **Telugu question finding the English PDF page**.
+  - Clearly unrelated questions (the weather, "what's your name" in Telugu) found nothing.
+  - **Measured scores:** related passages scored 0.80–0.90 and unrelated ones 0.75–0.83. That overlap is why the cut-off is lenient (0.80), why the AI is told to ignore passages that don't help, and why only cited passages are listed as sources.
+  - **Passage size:** 400 characters matched best. 500, 600 and 1000 were also compared.
+- **Managing documents:** removing a document also deletes its passages. An identical copy is refused, and a changed file replaces the old version. The knowledge base is kept between runs, and progress is reported while indexing.
+- **Assistant:**
+  - Matching passages are numbered in the prompt.
+  - The Sources line lists only the cited passages and ignores numbers that aren't passages.
+  - Talking points search for the current topic.
+  - With documents turned off, or if the search fails, it still answers, just without documents.
+  - An empty knowledge base never loads the model.
+- **UI** (in-process, fake AI server, dark and light themes):
+  - Add files ran in the background with progress. 3 files were added; a damaged one was reported with a reason.
+  - Try a search showed scores and passages.
+  - A live question was answered with "Sources: [1] kb_faq.pdf, page 2 · [2] kb_pitch.pptx, slide 3".
+  - Remove selected worked.
+- **Real app:** a separate copy (with temporary folders) started without errors and created its knowledge database.
+- **Speed and memory:** the model loads in 2.4 s, searching takes about 10 ms, indexing about 20 ms per passage, and it uses about 0.75 GB of RAM.
 
 ### Phase 3 test results (2026-12-21)
 **pytest: 84 passed, 1 skipped** (whole suite). The AI tests use a local fake OpenAI-compatible server, so **no real AI service has been tested yet**. That is your checklist below.
@@ -269,6 +345,16 @@ $env:AUDIO_E2E="1"; .venv\Scripts\python.exe -m pytest tests\test_audio_devices.
 | 5 | Unplug or switch the headset mid-meeting. You see an error, then it recovers (or switch device in Settings) | Not tested |
 | 6 | Share the screen while transcribing. The assistant is still not visible on the phone | Not tested |
 
+### Phase 4 checklist (your test)
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Knowledge Base → **Add files...** with your resume and one project PDF / DOCX / PPTX. Each shows ✓ with its passages | Not tested |
+| 2 | **Try a search** with a question your documents answer. The right file and page / slide come first | Not tested |
+| 3 | Play or ask a question about your documents with Ctrl+Alt+L on. The answer uses your facts and ends with **Sources:** | Not tested |
+| 4 | Ask a general question (e.g. "What is Kubernetes?"). It answers normally, with no or few sources | Not tested |
+| 5 | **Remove selected** a document. Its sources no longer appear | Not tested |
+| 6 | Optional: a Telugu question about an English document finds the right passage | Not tested |
+
 ### Phase 3 checklist (your test)
 | # | Scenario | Result |
 |---|---|---|
@@ -278,6 +364,8 @@ $env:AUDIO_E2E="1"; .venv\Scripts\python.exe -m pytest tests\test_audio_devices.
 | 4 | A Telugu question gets detected and answered in Telugu | Not tested |
 | 5 | Switch to a second provider and back. Each keeps its own base URL and model | Not tested |
 | 6 | Share the screen. The answers are still not visible on the phone | Not tested |
+
+Phase 3 result (user, 2026-12-21): "it works, answers showing" ✅. Items 3–6 weren't reported individually.
 
 ## Known limitations
 **Capture exclusion**
@@ -307,6 +395,15 @@ $env:AUDIO_E2E="1"; .venv\Scripts\python.exe -m pytest tests\test_audio_devices.
 - **Free tiers have rate limits.** In a long meeting with automatic answers you may hit them; the app shows "rate limit / quota reached".
 - **Local models need a fast PC.** Ollama on this 4 GB GPU shares memory with Whisper. A 3B model fits; bigger ones are slow.
 
+**Knowledge base**
+- **Scanned PDFs** (photos or images of text) and **password-protected files** can't be read, because there is no OCR. Old `.doc` / `.ppt` files must be saved as `.docx` / `.pptx` first. Excel isn't supported.
+- **Search matches meaning, not exact words.** Rare names and codes (for example a ticket ID) may not be found. Check with **Try a search**.
+- **Small talk can match loosely related passages.** The AI is told to ignore passages that don't help, and only cited passages appear under Sources. The AI may still cite a passage loosely.
+- **Word documents have no page numbers** (Word decides pages when it displays the file), so their sources name the file only.
+- **Images, charts and diagrams aren't read**, only their text. Headers and footers of Word files are skipped. Text boxes may appear twice.
+- **Only the top 4 passages are used per question.** Questions that need a whole long document summarised are out of scope.
+- **The search model uses about 0.75 GB of RAM** while the app runs with documents. It loads when listening starts or at the first search.
+
 **General**
 - Ctrl+Alt shortcuts can clash with AltGr keyboard layouts or other apps. Clashes are shown and can be rebound.
 - Phase 1 also leaves out excluding the dashboard window from capture, position presets, a start-minimised option and click-through mode.
@@ -314,7 +411,7 @@ $env:AUDIO_E2E="1"; .venv\Scripts\python.exe -m pytest tests\test_audio_devices.
 ## Roadmap
 1. ~~Desktop UI, floating assistant, shortcuts, capture-exclusion testing~~
 2. ~~Audio capture (WASAPI), voice activity detection (Silero VAD), live transcription (Faster-Whisper; English and Telugu)~~ (waiting for your test)
-3. ~~LLM integration and question detection (configurable OpenAI-compatible services; keys in Windows Credential Manager)~~ (waiting for your test)
-4. Knowledge base: upload PDF, DOCX and PPTX files, then search them with embeddings (RAG)
+3. ~~LLM integration and question detection (configurable OpenAI-compatible services; keys in Windows Credential Manager)~~
+4. ~~Knowledge base: PDF, DOCX and PPTX, local embeddings, vector search with source references~~ (waiting for your test). SQLite with exact search is used instead of ChromaDB / FAISS: it gives the same results at this size with one less dependency, and FAISS can replace it if the knowledge base grows past about 200k passages.
 5. Meeting summaries, decisions, action items, history, search and export
 6. Optimisation and Windows installer (PyInstaller)

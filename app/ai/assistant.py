@@ -4,6 +4,7 @@ Public methods run on the UI thread; each LLM call runs on its own worker thread
 Qt signals. A newer request cancels the one still streaming (only the latest answer matters).
 """
 import logging
+import re
 import threading
 import time
 
@@ -20,6 +21,13 @@ RECENT_WORDS = 2500  # transcript kept verbatim in prompts
 SUMMARY_CHUNK_WORDS = 1500  # older text folded into the summary at a time
 DUPLICATE_SECONDS = 60
 UI_UPDATE_SECONDS = 0.1  # throttle Markdown re-rendering while streaming
+CITATION = re.compile(r"\[(\d+)\]")
+
+
+def sources_line(text: str, hits) -> str:
+    """Markdown line naming the document passages the answer actually cites as [n]."""
+    cited = sorted({int(n) for n in CITATION.findall(text) if 1 <= int(n) <= len(hits)})
+    return "\n\n**Sources:** " + " · ".join(f"[{n}] {hits[n - 1].source}" for n in cited) if cited else ""
 
 
 class Memory:
@@ -65,9 +73,9 @@ class Assistant(QObject):
     suggestion = Signal(str, bool)  # Markdown so far, done
     status = Signal(str, str)  # state, message
 
-    def __init__(self, settings):
+    def __init__(self, settings, kb=None):
         super().__init__()
-        self.settings = settings
+        self.settings, self.kb = settings, kb
         self.memory = Memory()
         self.state = IDLE
         self._request = 0  # id of the request allowed to stream; bumping it cancels older ones
@@ -93,7 +101,7 @@ class Assistant(QObject):
         if detailed is None:
             detailed = self.settings.get("ai/answer_length") == "detailed"
         self._last_question = question
-        self._start(prompts.DETAILED if detailed else prompts.SHORT, question=question)
+        self._start(prompts.DETAILED if detailed else prompts.SHORT, query=question, question=question)
 
     def answer_last(self):
         """Hotkey: answer whatever the other side said last, even if it wasn't detected as a question."""
@@ -108,7 +116,8 @@ class Assistant(QObject):
             self.answer(self._last_question, detailed=True)
 
     def talking_points(self):
-        self._start(prompts.TALKING_POINTS)
+        transcript, _ = self.memory.snapshot()
+        self._start(prompts.TALKING_POINTS, query=transcript[-400:])  # documents about the current topic
 
     def stop(self):
         self._request += 1
@@ -142,25 +151,41 @@ class Assistant(QObject):
             return None
         return config
 
-    def _messages(self, task: str) -> list[dict]:
+    def _search(self, query: str) -> list:
+        if not (self.kb and query.strip() and self.settings.get("kb/use_in_answers")):
+            return []
+        try:
+            return self.kb.search(query)
+        except Exception as e:  # answer without documents rather than not at all
+            log.warning("Document search failed: %s", e)
+            return []
+
+    def _messages(self, task: str, hits=()) -> list[dict]:
         transcript, summary = self.memory.snapshot()
+        documents = prompts.DOCUMENTS.format(passages="\n".join(
+            f"[{n}] ({hit.source}) {hit.text}" for n, hit in enumerate(hits, 1))) if hits else ""
         context = prompts.CONTEXT.format(context=(self.settings.get("ai/context") or "").strip() or "(not provided)",
-                                         summary=summary or "(none yet)", transcript=transcript or "(nothing yet)")
+                                         summary=summary or "(none yet)", transcript=transcript or "(nothing yet)",
+                                         documents=documents)
         return [{"role": "system", "content": prompts.SYSTEM},
                 {"role": "user", "content": f"{context}\n\n{task}"}]
 
-    def _start(self, template: str, **fields):
+    def _start(self, template: str, query: str = "", **fields):
         config = self._config()
         if config is None:
             return
         self._request += 1
-        messages = self._messages(template.format(**fields))
         self._set_status(THINKING, f"Asking {config['label']} ({config['model']})...")
-        threading.Thread(target=self._stream, args=(self._request, config, messages), daemon=True).start()
+        threading.Thread(target=self._stream, args=(self._request, config, template.format(**fields), query),
+                         daemon=True).start()
 
-    def _stream(self, request_id, config, messages):
+    def _stream(self, request_id, config, task, query):
         text, last_emit = "", 0.0
         try:
+            hits = self._search(query)  # on this thread: the first search loads the embedding model
+            if request_id != self._request:
+                return
+            messages = self._messages(task, hits)
             stream = make_client(config["base_url"], config["key"]).chat.completions.create(
                 model=config["model"], messages=messages, stream=True)
             with stream:  # closing it on cancel stops the download
@@ -177,8 +202,10 @@ class Assistant(QObject):
                         self.suggestion.emit(text, False)
                         last_emit = time.monotonic()
             if request_id == self._request:
-                self.suggestion.emit(text or "_(the model returned an empty answer)_", True)
-                self._set_status(IDLE, f"Answered with {config['model']}")
+                self.suggestion.emit((text or "_(the model returned an empty answer)_") + sources_line(text, hits),
+                                     True)
+                checked = f" ({len(hits)} document passages checked)" if hits else ""
+                self._set_status(IDLE, f"Answered with {config['model']}{checked}")
         except Exception as e:
             if request_id != self._request:
                 return  # cancelled; its error no longer matters
