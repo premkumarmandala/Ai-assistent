@@ -38,6 +38,12 @@ QPushButton#primary { background: $accent; color: white; border: none; }
 QPushButton#primary:disabled { background: $alt; color: $muted; border: 1px solid $border; }
 QProgressBar { background: $alt; border: none; border-radius: 4px; }
 QProgressBar::chunk { background: $accent; border-radius: 4px; }
+QPushButton#small { padding: 3px 9px; font-size: 11px; }
+QListWidget#questionList { background: $base; border: 1px solid $border; border-radius: 6px; padding: 2px;
+    outline: 0; }
+QListWidget#questionList::item { padding: 4px; border-bottom: 1px solid $border; }
+QListWidget#questionList::item:hover { background: $alt; }
+QListWidget#questionList::item:selected { background: $accent; color: white; }
 QToolButton#overlayButton { border: none; padding: 2px 7px; font-size: 13px; }
 QToolButton#overlayButton:hover { background: $alt; border-radius: 4px; }
 """)

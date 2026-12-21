@@ -1,0 +1,212 @@
+"""Meeting assistant: spots questions in the live transcript and streams answers from the configured LLM.
+
+Public methods run on the UI thread; each LLM call runs on its own worker thread and reports back through
+Qt signals. A newer request cancels the one still streaming (only the latest answer matters).
+"""
+import logging
+import threading
+import time
+
+from PySide6.QtCore import QObject, Signal
+
+from app.ai import prompts
+from app.ai.providers import friendly_error, make_client, provider_config
+from app.ai.questions import is_question
+
+log = logging.getLogger(__name__)
+
+IDLE, THINKING, ANSWERING, NOT_SET_UP, ERROR = "idle", "thinking", "answering", "not_set_up", "error"
+RECENT_WORDS = 2500  # transcript kept verbatim in prompts
+SUMMARY_CHUNK_WORDS = 1500  # older text folded into the summary at a time
+DUPLICATE_SECONDS = 60
+UI_UPDATE_SECONDS = 0.1  # throttle Markdown re-rendering while streaming
+
+
+class Memory:
+    """Meeting transcript for prompts. Old lines are folded into a summary so prompts stay bounded."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self.lines, self.summary, self.words = [], "", 0
+
+    def add(self, line: str):
+        with self._lock:
+            self.lines.append(line)
+            self.words += len(line.split())
+
+    def take_overflow(self) -> list[str]:
+        """Remove and return the oldest lines once the transcript is well past RECENT_WORDS."""
+        with self._lock:
+            if self.words <= RECENT_WORDS + SUMMARY_CHUNK_WORDS:
+                return []
+            taken, count = [], 0
+            while self.lines and count < SUMMARY_CHUNK_WORDS:
+                line = self.lines.pop(0)
+                taken.append(line)
+                count += len(line.split())
+            self.words -= count
+            return taken
+
+    def set_summary(self, summary: str):
+        with self._lock:
+            self.summary = summary
+
+    def snapshot(self) -> tuple[str, str]:
+        with self._lock:
+            return "\n".join(self.lines), self.summary
+
+
+class Assistant(QObject):
+    question_detected = Signal(str)
+    suggestion = Signal(str, bool)  # Markdown so far, done
+    status = Signal(str, str)  # state, message
+
+    def __init__(self, settings):
+        super().__init__()
+        self.settings = settings
+        self.memory = Memory()
+        self.state = IDLE
+        self._request = 0  # id of the request allowed to stream; bumping it cancels older ones
+        self._last_question = self._last_meeting_line = ""
+        self._seen = {}  # normalised question -> time asked
+        self._summarizing = False
+
+    # ---------- inputs (UI thread) ----------
+    def on_transcript(self, speaker: str, text: str, final: bool):
+        if not final or not text:
+            return
+        self.memory.add(f"{speaker}: {text}")
+        self._maybe_summarize()
+        if speaker != "Meeting":
+            return
+        self._last_meeting_line = text
+        if is_question(text) and not self._recently_seen(text):
+            self.question_detected.emit(text)
+            if self.settings.get("ai/auto_answer"):
+                self.answer(text)
+
+    def answer(self, question: str, detailed: bool | None = None):
+        if detailed is None:
+            detailed = self.settings.get("ai/answer_length") == "detailed"
+        self._last_question = question
+        self._start(prompts.DETAILED if detailed else prompts.SHORT, question=question)
+
+    def answer_last(self):
+        """Hotkey: answer whatever the other side said last, even if it wasn't detected as a question."""
+        if self._last_meeting_line:
+            self.question_detected.emit(self._last_meeting_line)
+            self.answer(self._last_meeting_line)
+        else:
+            self._set_status(IDLE, "Nothing has been said by the meeting yet")
+
+    def more_detail(self):
+        if self._last_question:
+            self.answer(self._last_question, detailed=True)
+
+    def talking_points(self):
+        self._start(prompts.TALKING_POINTS)
+
+    def stop(self):
+        self._request += 1
+        self._set_status(IDLE, "Stopped")
+
+    def reset(self):
+        """New meeting: forget the transcript, summary and questions."""
+        self.stop()
+        self.memory.reset()
+        self._seen.clear()
+        self._last_question = self._last_meeting_line = ""
+
+    # ---------- internals ----------
+    def _set_status(self, state, message):
+        self.state = state
+        log.info("AI %s: %s", state, message)  # status text only, never transcript content
+        self.status.emit(state, message)
+
+    def _recently_seen(self, text) -> bool:
+        now, key = time.monotonic(), " ".join(text.lower().split())
+        self._seen = {q: t for q, t in self._seen.items() if now - t < DUPLICATE_SECONDS}
+        seen = key in self._seen
+        self._seen[key] = now
+        return seen
+
+    def _config(self):
+        config = provider_config(self.settings)
+        if not config["base_url"] or not config["model"] or (config["needs_key"] and not config["key"]):
+            self._set_status(NOT_SET_UP, "Set up an AI service in Settings > AI service")
+            self.suggestion.emit("**Set up an AI service** in Settings > AI service to get answers.", True)
+            return None
+        return config
+
+    def _messages(self, task: str) -> list[dict]:
+        transcript, summary = self.memory.snapshot()
+        context = prompts.CONTEXT.format(context=(self.settings.get("ai/context") or "").strip() or "(not provided)",
+                                         summary=summary or "(none yet)", transcript=transcript or "(nothing yet)")
+        return [{"role": "system", "content": prompts.SYSTEM},
+                {"role": "user", "content": f"{context}\n\n{task}"}]
+
+    def _start(self, template: str, **fields):
+        config = self._config()
+        if config is None:
+            return
+        self._request += 1
+        messages = self._messages(template.format(**fields))
+        self._set_status(THINKING, f"Asking {config['label']} ({config['model']})...")
+        threading.Thread(target=self._stream, args=(self._request, config, messages), daemon=True).start()
+
+    def _stream(self, request_id, config, messages):
+        text, last_emit = "", 0.0
+        try:
+            stream = make_client(config["base_url"], config["key"]).chat.completions.create(
+                model=config["model"], messages=messages, stream=True)
+            with stream:  # closing it on cancel stops the download
+                for chunk in stream:
+                    if request_id != self._request:
+                        return
+                    delta = chunk.choices[0].delta.content if chunk.choices else None
+                    if not delta:
+                        continue
+                    if not text:
+                        self._set_status(ANSWERING, f"Answering with {config['model']}")
+                    text += delta
+                    if time.monotonic() - last_emit >= UI_UPDATE_SECONDS:
+                        self.suggestion.emit(text, False)
+                        last_emit = time.monotonic()
+            if request_id == self._request:
+                self.suggestion.emit(text or "_(the model returned an empty answer)_", True)
+                self._set_status(IDLE, f"Answered with {config['model']}")
+        except Exception as e:
+            if request_id != self._request:
+                return  # cancelled; its error no longer matters
+            message = friendly_error(e, config["base_url"])
+            log.warning("AI request failed: %s", message)
+            self._set_status(ERROR, message)
+            self.suggestion.emit(f"**AI error:** {message}", True)
+
+    def _maybe_summarize(self):
+        if self._summarizing:
+            return
+        old_lines = self.memory.take_overflow()
+        if not old_lines:
+            return
+        config = provider_config(self.settings)
+        if not config["model"] or (config["needs_key"] and not config["key"]):
+            return  # no AI configured: old lines are simply dropped, keeping memory bounded
+        self._summarizing = True
+        threading.Thread(target=self._summarize, args=(config, old_lines), daemon=True).start()
+
+    def _summarize(self, config, old_lines):
+        try:
+            _, summary = self.memory.snapshot()
+            prompt = prompts.SUMMARY.format(summary=summary or "(empty)", transcript="\n".join(old_lines))
+            reply = make_client(config["base_url"], config["key"]).chat.completions.create(
+                model=config["model"], messages=[{"role": "user", "content": prompt}])
+            self.memory.set_summary((reply.choices[0].message.content or "").strip())
+        except Exception as e:
+            log.warning("Meeting summary update failed: %s", friendly_error(e, config["base_url"]))
+        finally:
+            self._summarizing = False

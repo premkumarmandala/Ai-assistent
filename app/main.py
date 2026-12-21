@@ -7,6 +7,7 @@ from PySide6.QtCore import QLockFile, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from app.ai.assistant import Assistant
 from app.audio.pipeline import LiveTranscriber
 from app.settings import APP_NAME, LOG_DIR, MODELS_DIR, Settings
 from app.ui.dashboard import Dashboard
@@ -62,7 +63,16 @@ def main():
     live = LiveTranscriber(MODELS_DIR)
     live.transcript.connect(overlay.show_transcript)
     live.status.connect(overlay.show_audio_status)
-    dashboard = Dashboard(settings, overlay, live)
+    assistant = Assistant(settings)
+    live.transcript.connect(assistant.on_transcript)
+    assistant.question_detected.connect(overlay.add_question)
+    assistant.suggestion.connect(overlay.show_suggestion)
+    assistant.status.connect(overlay.show_ai_status)
+    overlay.question_clicked.connect(assistant.answer)
+    overlay.more_button.clicked.connect(assistant.more_detail)
+    overlay.points_button.clicked.connect(assistant.talking_points)
+    overlay.stop_ai_button.clicked.connect(assistant.stop)
+    dashboard = Dashboard(settings, overlay, live, assistant)
 
     hotkeys = HotkeyManager()
     app.installNativeEventFilter(hotkeys)
@@ -72,6 +82,9 @@ def main():
         "hotkeys/show_dashboard": dashboard.bring_to_front,
         "hotkeys/toggle_capture": overlay.toggle_capture_exclusion,
         "hotkeys/toggle_listening": dashboard.toggle_listening,
+        "hotkeys/answer_last": assistant.answer_last,
+        "hotkeys/more_detail": assistant.more_detail,
+        "hotkeys/talking_points": assistant.talking_points,
     }
 
     def register_hotkeys():

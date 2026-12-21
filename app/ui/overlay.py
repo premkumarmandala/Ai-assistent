@@ -3,9 +3,10 @@ import logging
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QSizeGrip, QTextEdit,
-                               QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QPlainTextEdit, QPushButton, QSizeGrip,
+                               QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
+from app.ai import assistant
 from app.audio import pipeline
 from app.ui.theme import set_pill
 from app.win.capture import ACTIVE, FAILED, OFF, UNSUPPORTED, set_capture_exclusion
@@ -18,12 +19,17 @@ CAPTURE_TEXT = {ACTIVE: ("Excluded", "ok"), OFF: ("Off - visible", "warn"),
 AUDIO_TEXT = {pipeline.IDLE: ("off", "idle"), pipeline.LOADING: ("loading model", "idle"),
               pipeline.LISTENING: ("listening", "ok"), pipeline.PAUSED: ("paused", "warn"),
               pipeline.DEVICE_ERROR: ("device error", "bad"), pipeline.ERROR: ("error", "bad")}
+AI_TEXT = {assistant.IDLE: ("ready", "idle"), assistant.THINKING: ("thinking", "warn"),
+           assistant.ANSWERING: ("answering", "ok"), assistant.NOT_SET_UP: ("not set up", "idle"),
+           assistant.ERROR: ("error", "bad")}
 MAX_TRANSCRIPT_LINES = 1000  # older lines are dropped to bound memory; full history arrives in Phase 5
-NORMAL_SIZE, COMPACT_SIZE = (380, 560), (380, 200)
+MAX_QUESTIONS = 100
+NORMAL_SIZE, COMPACT_SIZE = (400, 680), (400, 280)
 
 
 class Overlay(QWidget):
     changed = Signal()  # visibility, mode or capture state changed
+    question_clicked = Signal(str)
 
     def __init__(self, settings):
         super().__init__(None, self._flags(settings.get("overlay/always_on_top")))
@@ -37,6 +43,7 @@ class Overlay(QWidget):
         self.setWindowOpacity(settings.get("overlay/opacity") / 100)
         self._build()
         self.show_audio_status(pipeline.IDLE, "Not listening. Press Ctrl+Alt+L or use Live Assistant.")
+        self.show_ai_status(assistant.IDLE, "Waiting for a question")
         self._apply_mode()
         self._restore_geometry()
 
@@ -66,8 +73,6 @@ class Overlay(QWidget):
         pills = QHBoxLayout()
         pills.setSpacing(4)
         self.assistant_pill, self.audio_pill, self.capture_pill = (QLabel(objectName="pill") for _ in range(3))
-        set_pill(self.assistant_pill, "Assistant: idle", "idle")
-        self.assistant_pill.setToolTip("AI answers arrive in Phase 3")
         for pill in (self.assistant_pill, self.audio_pill, self.capture_pill):
             pills.addWidget(pill)
         pills.addStretch()
@@ -78,16 +83,26 @@ class Overlay(QWidget):
         self.transcript.setMaximumBlockCount(MAX_TRANSCRIPT_LINES)
         self.partial = QLabel(wordWrap=True)
         self.partial.setProperty("muted", True)
-        self.questions = QPlainTextEdit(readOnly=True, placeholderText="Detected questions appear here (Phase 3).")
-        self.suggestions = QTextEdit(readOnly=True,
-                                     placeholderText="AI answers and talking points appear here (Phase 3).")
+        self.questions = QListWidget(objectName="questionList", wordWrap=True, toolTip="Click a question to answer it",
+                                     horizontalScrollBarPolicy=Qt.ScrollBarAlwaysOff)
+        self.questions.itemClicked.connect(lambda item: self.question_clicked.emit(item.text()))
+        self.suggestions = QTextEdit(readOnly=True, placeholderText="Answers appear here when someone asks a "
+                                                                    "question (set up an AI service in Settings).")
         self.notes = QPlainTextEdit(placeholderText="Your notes (kept in memory only until Phase 5).")
+        actions = QWidget()
+        actions_lay = QHBoxLayout(actions)
+        actions_lay.setContentsMargins(0, 0, 0, 0)
+        self.more_button, self.points_button, self.stop_ai_button = (
+            QPushButton(text, objectName="small") for text in ("More detail", "Talking points", "Stop"))
+        for button in (self.more_button, self.points_button, self.stop_ai_button):
+            actions_lay.addWidget(button)
+        actions_lay.addStretch()
         self._full_only = [
             self._section(lay, "LIVE TRANSCRIPTION", self.transcript, 3, footer=self.partial),
             self._section(lay, "DETECTED QUESTIONS", self.questions, 2),
         ]
-        self._section(lay, "AI SUGGESTIONS", self.suggestions, 3)
-        self._full_only.append(self._section(lay, "IMPORTANT NOTES", self.notes, 2))
+        self._section(lay, "AI SUGGESTIONS", self.suggestions, 6, footer=actions)  # the most important part
+        self._full_only.append(self._section(lay, "IMPORTANT NOTES", self.notes, 1))
 
         grip_row = QHBoxLayout()
         grip_row.addStretch()
@@ -188,6 +203,25 @@ class Overlay(QWidget):
         self.audio_pill.setToolTip(message)
         if state != pipeline.LISTENING:
             self.partial.clear()
+
+    # ---------- AI assistant ----------
+    def add_question(self, text: str):
+        self.questions.addItem(text)
+        while self.questions.count() > MAX_QUESTIONS:
+            self.questions.takeItem(0)
+        self.questions.scrollToBottom()
+
+    def show_suggestion(self, markdown: str, _done: bool = True):
+        self.suggestions.setMarkdown(markdown)
+
+    def show_ai_status(self, state: str, message: str):
+        text, pill_state = AI_TEXT[state]
+        set_pill(self.assistant_pill, f"AI: {text}", pill_state)
+        self.assistant_pill.setToolTip(message)
+
+    def clear_session(self):
+        for widget in (self.transcript, self.partial, self.questions, self.suggestions):
+            widget.clear()
 
     # ---------- capture exclusion ----------
     def apply_capture_exclusion(self):

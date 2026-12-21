@@ -3,24 +3,31 @@ import html
 import logging
 import platform
 import sys
+import threading
 
 from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import Qt, Signal, qVersion
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QProgressBar,
-                               QPushButton, QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
+                               QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget, QVBoxLayout,
+                               QWidget)
 
+from app.ai import providers
 from app.audio import pipeline
 from app.audio.capture import DEFAULT_DEVICE, LOOPBACK, MIC, NO_DEVICE, list_devices
 from app.audio.transcriber import LANGUAGES, MODELS
 from app.settings import HOTKEY_LABELS, LOG_DIR, MODELS_DIR
-from app.ui.overlay import AUDIO_TEXT, CAPTURE_TEXT
+from app.ui.overlay import AI_TEXT, AUDIO_TEXT, CAPTURE_TEXT
 from app.ui.theme import apply_theme, set_pill
 from app.win.capture_selftest import PASS, run_selftest
 
 log = logging.getLogger(__name__)
 
 PAGES = ["Dashboard", "Live Assistant", "Knowledge Base", "Meeting History", "Settings"]
+AI_PRIVACY_NOTICE = (
+    "With a cloud provider (Gemini, OpenAI, custom), the recent meeting transcript and your context notes are "
+    "sent to that provider to generate answers. Ollama runs on this computer and keeps everything local. "
+    "API keys are stored in Windows Credential Manager, never in the settings file.")
 CAPTURE_NOTICE = (
     "Capture exclusion asks Windows (WDA_EXCLUDEFROMCAPTURE) to leave the assistant window out of screen "
     "captures. It is not a security boundary and is not guaranteed: some capture methods, display drivers, "
@@ -54,6 +61,16 @@ def _combo(items: dict, current, on_change):
     return combo
 
 
+def _row(*widgets):
+    """Widgets side by side; the first one stretches."""
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    for i, widget in enumerate(widgets):
+        lay.addWidget(widget, 1 if i == 0 else 0)
+    return box
+
+
 def _page(title, subtitle):
     page = QWidget()
     lay = QVBoxLayout(page)
@@ -66,10 +83,12 @@ def _page(title, subtitle):
 
 class Dashboard(QMainWindow):
     hotkeys_changed = Signal()  # user edited shortcuts; main re-registers them
+    _background_done = Signal(object, object)  # callback, result (or exception) from _in_background
 
-    def __init__(self, settings, overlay, live):
+    def __init__(self, settings, overlay, live, assistant):
         super().__init__()
-        self.settings, self.overlay, self.live = settings, overlay, live
+        self.settings, self.overlay, self.live, self.assistant = settings, overlay, live, assistant
+        self._background_done.connect(self._run_callback)  # bound method: runs on the UI thread
         self.tray = None  # set by main when a system tray exists
         self._tray_hint_shown = False
         self._overlay_buttons, self._audio_pills, self._audio_labels = [], [], []
@@ -94,7 +113,7 @@ class Dashboard(QMainWindow):
         panel_lay.setContentsMargins(0, 0, 0, 8)
         panel_lay.addWidget(QLabel("AI Meeting Assistant", objectName="appTitle"))
         panel_lay.addWidget(self.sidebar)
-        panel_lay.addWidget(_label("  Phase 2 preview", muted=True))
+        panel_lay.addWidget(_label("  Phase 3 preview", muted=True))
         root = QWidget()
         root_lay = QHBoxLayout(root)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -106,8 +125,10 @@ class Dashboard(QMainWindow):
         overlay.changed.connect(self.refresh)
         live.status.connect(self.on_audio_status)
         live.level.connect(self.on_level)
+        assistant.status.connect(self.on_ai_status)
         self.refresh()
         self.on_audio_status(pipeline.IDLE, "Not listening.")
+        self.on_ai_status(assistant.state, "Waiting for a question")
 
     # ---------- pages ----------
     def _overlay_button(self):
@@ -162,7 +183,14 @@ class Dashboard(QMainWindow):
         card, cl = _card("Live transcription")
         cl.addWidget(self._audio_pill(), alignment=Qt.AlignLeft)
         cl.addWidget(self._audio_label())
-        grid.addWidget(card, 2, 0, 1, 2)
+        grid.addWidget(card, 2, 0)
+
+        card, cl = _card("AI assistant")
+        self.ai_pill = QLabel(objectName="pill")
+        self.ai_label = _label(muted=True)
+        cl.addWidget(self.ai_pill, alignment=Qt.AlignLeft)
+        cl.addWidget(self.ai_label)
+        grid.addWidget(card, 2, 1)
 
         card, cl = _card("About capture exclusion")
         cl.addWidget(_label(CAPTURE_NOTICE, muted=True))
@@ -183,8 +211,8 @@ class Dashboard(QMainWindow):
         return label
 
     def _live_page(self):
-        page, lay = _page("Live Assistant",
-                          "Listen to the meeting and control the floating assistant. AI answers arrive in Phase 3.")
+        page, lay = _page("Live Assistant", "Listen to the meeting and control the floating assistant. "
+                                            "Detected questions are answered by the AI service set up in Settings.")
 
         card, cl = _card("Live transcription")
         row = QHBoxLayout()
@@ -208,6 +236,9 @@ class Dashboard(QMainWindow):
         cl.addLayout(levels)
         cl.addWidget(_label("Use headphones: with speakers, the microphone also hears the meeting and its words "
                             "appear twice (as You). Transcripts are kept in memory only until Phase 5.", muted=True))
+        new_meeting = QPushButton("New meeting (clear transcript and AI memory)")
+        new_meeting.clicked.connect(self.new_meeting)
+        cl.addWidget(new_meeting, alignment=Qt.AlignLeft)
         lay.addWidget(card)
         card, cl = _card("Assistant window")
         row = QHBoxLayout()
@@ -286,6 +317,49 @@ class Dashboard(QMainWindow):
                             f"1.6 GB, large-v3 about 3 GB). After that everything runs offline.", muted=True))
         lay.addWidget(card)
 
+        card, cl = _card("AI service")
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.ai_provider = _combo({name: p["label"] for name, p in providers.PRESETS.items()},
+                                  self.settings.get("ai/provider"), self._select_provider)
+        form.addRow("Provider", self.ai_provider)
+        self.ai_base_url = QLineEdit(placeholderText="https://host/v1")
+        self.ai_base_url.editingFinished.connect(
+            lambda: self._save_provider_field("base_url", self.ai_base_url.text().strip()))
+        form.addRow("Base URL", self.ai_base_url)
+        self.ai_model = QComboBox(editable=True)
+        self.ai_model.currentTextChanged.connect(lambda text: self._save_provider_field("model", text.strip()))
+        load_models = QPushButton("Load models")
+        load_models.clicked.connect(self._load_models)
+        form.addRow("Model", _row(self.ai_model, load_models))
+        self.ai_key = QLineEdit(echoMode=QLineEdit.Password, placeholderText="Paste the API key, then Save key")
+        save_key, delete_key = QPushButton("Save key"), QPushButton("Delete key")
+        save_key.clicked.connect(self._save_key)
+        delete_key.clicked.connect(self._delete_key)
+        form.addRow("API key", _row(self.ai_key, save_key, delete_key))
+        self.ai_key_status = _label(muted=True)
+        self.ai_key_status.setOpenExternalLinks(True)
+        form.addRow("", self.ai_key_status)
+        test = QPushButton("Test connection", objectName="primary")
+        test.clicked.connect(self._test_ai)
+        self.ai_result = _label()
+        form.addRow("", _row(self.ai_result, test))
+        context = QPlainTextEdit(self.settings.get("ai/context"), maximumHeight=90, placeholderText=(
+            "Helps the AI answer as you. E.g.: I'm a backend engineer at Acme presenting our payment service "
+            "to a client. I work with Python, Kafka and PostgreSQL."))
+        context.textChanged.connect(lambda: self.settings.set("ai/context", context.toPlainText()))
+        form.addRow("About me / meeting", context)
+        auto = QCheckBox("Answer detected questions automatically", checked=self.settings.get("ai/auto_answer"))
+        auto.toggled.connect(lambda on: self.settings.set("ai/auto_answer", on))
+        form.addRow("", auto)
+        form.addRow("Answer length", _combo({"short": "Short (2-4 points to say)", "detailed": "Detailed"},
+                                            self.settings.get("ai/answer_length"),
+                                            lambda value: self.settings.set("ai/answer_length", value)))
+        cl.addLayout(form)
+        cl.addWidget(_label(AI_PRIVACY_NOTICE, muted=True))
+        lay.addWidget(card)
+        self._select_provider(self.settings.get("ai/provider"))
+
         card, cl = _card("Global keyboard shortcuts")
         grid = QGridLayout()
         self.hotkey_edits, self.hotkey_status = {}, {}
@@ -326,6 +400,109 @@ class Dashboard(QMainWindow):
                 combo.addItem(f"{saved} (not connected)", saved)
             combo.setCurrentIndex(combo.findData(saved))
             combo.blockSignals(False)
+
+    # ---------- AI service ----------
+    def _in_background(self, work, done):
+        """Run work() off the UI thread (network calls), then done(result or exception) on the UI thread."""
+        def run():
+            try:
+                result = work()
+            except Exception as e:
+                result = e
+            self._background_done.emit(done, result)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _run_callback(self, done, result):
+        done(result)
+
+    def _provider(self):
+        return self.ai_provider.currentData()
+
+    def _select_provider(self, provider):
+        self.settings.set("ai/provider", provider)
+        config = providers.provider_config(self.settings, provider)
+        self.ai_base_url.setText(config["base_url"])
+        self.ai_model.blockSignals(True)  # showing saved values must not re-save them
+        self.ai_model.clear()
+        self.ai_model.setEditText(config["model"])
+        self.ai_model.blockSignals(False)
+        self.ai_key.clear()
+        self.ai_result.clear()
+        self._show_key_status()
+
+    def _save_provider_field(self, field, value):
+        self.settings.set(f"ai/{self._provider()}/{field}", value)
+
+    def _show_key_status(self):
+        config = providers.provider_config(self.settings, self._provider())
+        url = config["key_url"]
+        link = f" <a href='{url}'>{url}</a>" if url else ""
+        if config["key"]:
+            text = f"Key saved in Windows Credential Manager (ends in ...{html.escape(config['key'][-4:])})"
+        elif config["needs_key"]:
+            text = "No key saved. Get one at" + link
+        else:
+            text = "No key needed." + (f" Install Ollama from{link} and pull a model." if url else "")
+        self.ai_key_status.setText(text)
+
+    def _save_key(self):
+        key = self.ai_key.text().strip()
+        if not key:
+            self.ai_result.setText("Paste a key first.")
+            return
+        try:
+            providers.set_key(self._provider(), key)
+        except Exception as e:
+            log.exception("Could not save API key")
+            self.ai_result.setText(f"Could not save the key: {e}")
+            return
+        self.ai_key.clear()
+        self.ai_result.setText("Key saved.")
+        self._show_key_status()
+
+    def _delete_key(self):
+        providers.delete_key(self._provider())
+        self.ai_result.setText("Key deleted.")
+        self._show_key_status()
+
+    def _current_ai_fields(self):
+        key = self.ai_key.text().strip() or providers.get_key(self._provider())  # lets you test before saving
+        return self.ai_base_url.text().strip(), key, self.ai_model.currentText().strip()
+
+    def _load_models(self):
+        base_url, key, _ = self._current_ai_fields()
+        self.ai_result.setText("Loading models...")
+        self._in_background(lambda: providers.list_models(base_url, key),
+                            lambda result: self._models_loaded(result, base_url))
+
+    def _models_loaded(self, result, base_url):
+        if isinstance(result, Exception):
+            self.ai_result.setText(providers.friendly_error(result, base_url))
+            return
+        current = self.ai_model.currentText()
+        self.ai_model.blockSignals(True)
+        self.ai_model.clear()
+        self.ai_model.addItems(result)
+        self.ai_model.setEditText(current)
+        self.ai_model.blockSignals(False)
+        self.ai_result.setText(f"{len(result)} models available: pick one from the Model list.")
+
+    def _test_ai(self):
+        base_url, key, model = self._current_ai_fields()
+        self.ai_result.setText("Testing...")
+        self._in_background(
+            lambda: providers.test_connection(base_url, key, model),
+            lambda result: self.ai_result.setText(providers.friendly_error(result, base_url)
+                                                  if isinstance(result, Exception) else f"\u2713 {result}"))
+
+    def on_ai_status(self, state, message):
+        text, pill_state = AI_TEXT[state]
+        set_pill(self.ai_pill, text.capitalize(), pill_state)
+        self.ai_label.setText(message)
+
+    def new_meeting(self):
+        self.overlay.clear_session()
+        self.assistant.reset()
 
     # ---------- listening ----------
     def _audio_args(self):

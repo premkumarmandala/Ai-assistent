@@ -16,6 +16,9 @@ HOTKEY_LABELS = {
     "hotkeys/show_dashboard": "Show dashboard",
     "hotkeys/toggle_capture": "Toggle capture exclusion",
     "hotkeys/toggle_listening": "Start / pause listening",
+    "hotkeys/answer_last": "Answer the last thing said",
+    "hotkeys/more_detail": "More detail on the last answer",
+    "hotkeys/talking_points": "Talking points for the current topic",
 }
 
 DEFAULTS = {
@@ -33,6 +36,13 @@ DEFAULTS = {
     "audio/loopback_device": "",
     "audio/language": "auto",
     "audio/model": "auto",
+    "hotkeys/answer_last": "Ctrl+Alt+A",
+    "hotkeys/more_detail": "Ctrl+Alt+E",
+    "hotkeys/talking_points": "Ctrl+Alt+T",
+    "ai/provider": "gemini",  # per-provider base_url / model live under ai/<provider>/...; keys in Credential Manager
+    "ai/context": "",
+    "ai/auto_answer": True,
+    "ai/answer_length": "short",
 }
 
 
