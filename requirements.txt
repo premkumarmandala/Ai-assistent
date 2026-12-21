@@ -1,0 +1,8 @@
+PySide6-Essentials==6.12.1
+faster-whisper==1.2.1       # speech recognition; also brings Silero VAD (ONNX), onnxruntime, PyAV, numpy
+PyAudioWPatch==0.2.12.9     # WASAPI microphone + loopback capture
+nvidia-cublas-cu12==12.9.2.10  # GPU transcription (~750 MB). Optional: without it the app uses the CPU
+
+# tests only
+pytest>=9
+Pillow>=12  # tests/e2e_external.py screenshots

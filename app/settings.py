@@ -1,0 +1,51 @@
+"""User settings, stored as INI at %APPDATA%\\AIMeetingAssistant\\settings.ini."""
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QSettings
+
+APP_NAME = "AIMeetingAssistant"
+CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+# shortcut: models live next to the code (D: here, since C: is nearly full); revisit for the installer (Phase 6)
+MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+
+HOTKEY_LABELS = {
+    "hotkeys/toggle_overlay": "Show / hide assistant",
+    "hotkeys/toggle_compact": "Compact presentation mode",
+    "hotkeys/show_dashboard": "Show dashboard",
+    "hotkeys/toggle_capture": "Toggle capture exclusion",
+    "hotkeys/toggle_listening": "Start / pause listening",
+}
+
+DEFAULTS = {
+    "theme": "dark",
+    "overlay/opacity": 95,
+    "overlay/always_on_top": True,
+    "overlay/capture_exclusion": True,
+    "overlay/compact": False,
+    "hotkeys/toggle_overlay": "Ctrl+Alt+H",
+    "hotkeys/toggle_compact": "Ctrl+Alt+P",  # Ctrl+Alt+M was taken by another app on the dev machine
+    "hotkeys/show_dashboard": "Ctrl+Alt+D",
+    "hotkeys/toggle_capture": "Ctrl+Alt+X",
+    "hotkeys/toggle_listening": "Ctrl+Alt+L",
+    "audio/mic_device": "",  # "" = Windows default, "none" = off
+    "audio/loopback_device": "",
+    "audio/language": "auto",
+    "audio/model": "auto",
+}
+
+
+class Settings:
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path or CONFIG_DIR / "settings.ini")
+        self._q = QSettings(str(self.path), QSettings.IniFormat)
+
+    def get(self, key: str):
+        default = DEFAULTS.get(key)
+        if default is None:  # e.g. window geometry blobs
+            return self._q.value(key)
+        return self._q.value(key, default, type=type(default))  # INI stores strings; coerce back
+
+    def set(self, key: str, value) -> None:
+        self._q.setValue(key, value)
