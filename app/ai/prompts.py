@@ -50,3 +50,26 @@ Current summary:
 
 New transcript to add:
 {transcript}"""
+
+MEETING_NOTES = """Write the notes of a meeting that just ended, from its transcript ("Meeting" = other \
+participants, "You" = me) and my own notes. Write in the language of the transcript (English or Telugu). Include \
+only what was actually said; never invent names, dates or numbers. Write "None" under a heading with nothing to report.
+
+Reply with Markdown in exactly this format:
+# <short title of the meeting, under 8 words>
+## Summary
+<2-4 sentences>
+## Key discussion points
+- <point>
+## Decisions
+- <decision>
+## Action items
+- [ ] <task> (<owner, if said>; <due date, if said>)
+## Open questions
+- <question still unanswered>
+
+My notes:
+{notes}
+
+Transcript:
+{transcript}"""

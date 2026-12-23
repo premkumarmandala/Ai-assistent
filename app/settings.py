@@ -1,15 +1,20 @@
 """User settings, stored as INI at %APPDATA%\\AIMeetingAssistant\\settings.ini."""
 import os
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
 
 APP_NAME = "AIMeetingAssistant"
+APP_VERSION = "1.0.0"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
 KB_PATH = LOG_DIR / "knowledge.db"  # extracted text + embeddings of the user's documents
-# shortcut: models live next to the code (D: here, since C: is nearly full); revisit for the installer (Phase 6)
-MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+HISTORY_PATH = LOG_DIR / "meetings.db"  # transcripts, answers, notes and summaries of past meetings
+# Models (2-5 GB) live next to the program, not in AppData: the installer lets you pick a drive with room for them.
+# The installed app is per-user, so this folder is writable.
+APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+MODELS_DIR = APP_DIR / "models"
 
 HOTKEY_LABELS = {
     "hotkeys/toggle_overlay": "Show / hide assistant",
@@ -45,6 +50,8 @@ DEFAULTS = {
     "ai/auto_answer": True,
     "ai/answer_length": "short",
     "kb/use_in_answers": True,
+    "history/save": True,
+    "history/auto_summary": True,
 }
 
 

@@ -27,10 +27,11 @@ def _make(tmp_path, fake, **settings_values):
     for key, value in settings_values.items():
         settings.set(key, value)
     assistant = Assistant(settings)
-    events = {"questions": [], "partial": [], "done": [], "status": []}
+    events = {"questions": [], "partial": [], "done": [], "status": [], "answered": []}
     assistant.question_detected.connect(events["questions"].append)
     assistant.suggestion.connect(lambda text, done: events["done" if done else "partial"].append(text))
     assistant.status.connect(lambda state, message: events["status"].append((state, message)))
+    assistant.answered.connect(lambda question, answer: events["answered"].append((question, answer)))
     return assistant, events
 
 
@@ -95,6 +96,7 @@ def test_more_detail_and_talking_points(app, tmp_path, fake):
     assistant.talking_points()
     _wait(app, lambda: len(events["done"]) == 3, timeout=10)
     assert "talking points" in fake.requests[-1]["messages"][1]["content"]
+    assert [q for q, _ in events["answered"]] == [QUESTION, QUESTION, "Talking points"]  # saved in the history
 
 
 def test_answer_last_uses_latest_meeting_line(app, tmp_path, fake):
@@ -121,6 +123,7 @@ def test_api_error_is_reported(app, tmp_path, fake):
     _wait(app, lambda: events["done"], timeout=10)
     assert events["status"][-1] == (ERROR, "API key rejected. Check it in Settings > AI service.")
     assert events["done"][-1].startswith("**AI error:**")
+    assert events["answered"] == []  # errors are not saved as answers
 
 
 def test_memory_is_bounded_and_summarized(app, tmp_path, fake):
@@ -165,6 +168,7 @@ def test_document_passages_in_prompt_and_cited_sources_shown(app, tmp_path, fake
     assert "[2] (faq.pdf, page 2) Support answers" in prompt
     assert assistant.kb.queries == [QUESTION]
     assert events["done"] == [fake.reply + "\n\n**Sources:** [1] design.docx"]  # only what the answer cites
+    assert events["answered"] == [(QUESTION, events["done"][0])]
     _wait(app, lambda: assistant.state == IDLE, timeout=5)
     assert "2 document passages checked" in events["status"][-1][1]
 

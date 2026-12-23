@@ -21,6 +21,8 @@ RECENT_WORDS = 2500  # transcript kept verbatim in prompts
 SUMMARY_CHUNK_WORDS = 1500  # older text folded into the summary at a time
 DUPLICATE_SECONDS = 60
 UI_UPDATE_SECONDS = 0.1  # throttle Markdown re-rendering while streaming
+NOTES_MAX_WORDS = 20000  # about 2.5 hours of talk
+NOTES_TIMEOUT = 120  # seconds: writing up a whole meeting takes longer than an answer
 CITATION = re.compile(r"\[(\d+)\]")
 
 
@@ -28,6 +30,40 @@ def sources_line(text: str, hits) -> str:
     """Markdown line naming the document passages the answer actually cites as [n]."""
     cited = sorted({int(n) for n in CITATION.findall(text) if 1 <= int(n) <= len(hits)})
     return "\n\n**Sources:** " + " · ".join(f"[{n}] {hits[n - 1].source}" for n in cited) if cited else ""
+
+
+def _ready(config) -> bool:
+    return bool(config["base_url"] and config["model"] and (config["key"] or not config["needs_key"]))
+
+
+def write_meeting_notes(settings, transcript: str, notes: str) -> tuple[str, str]:
+    """(title, Markdown notes) of a finished meeting from the configured AI service.
+
+    Raises RuntimeError with a readable message."""
+    config = provider_config(settings)
+    if not _ready(config):
+        raise RuntimeError("set up an AI service in Settings > AI service")
+    lines, words = transcript.splitlines(), 0
+    for i in range(len(lines) - 1, -1, -1):
+        words += len(lines[i].split())
+        if words > NOTES_MAX_WORDS:
+            # shortcut: very long meetings keep only their end; summarise in parts if meetings run past ~2.5 hours
+            lines = ["(The start of the meeting was left out: too long.)"] + lines[i + 1:]
+            break
+    prompt = prompts.MEETING_NOTES.format(notes=notes.strip() or "(none)",
+                                          transcript="\n".join(lines) or "(nothing was transcribed)")
+    try:
+        reply = make_client(config["base_url"], config["key"], timeout=NOTES_TIMEOUT).chat.completions.create(
+            model=config["model"], messages=[{"role": "user", "content": prompt}])
+    except Exception as e:
+        raise RuntimeError(friendly_error(e, config["base_url"])) from e
+    text = (reply.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("the model returned an empty summary")
+    if text.startswith("# "):
+        title, _, text = text.partition("\n")
+        return title[2:].strip(), text.strip()
+    return "", text
 
 
 class Memory:
@@ -72,6 +108,7 @@ class Assistant(QObject):
     question_detected = Signal(str)
     suggestion = Signal(str, bool)  # Markdown so far, done
     status = Signal(str, str)  # state, message
+    answered = Signal(str, str)  # question (or "Talking points"), final Markdown: for the meeting history
 
     def __init__(self, settings, kb=None):
         super().__init__()
@@ -101,7 +138,8 @@ class Assistant(QObject):
         if detailed is None:
             detailed = self.settings.get("ai/answer_length") == "detailed"
         self._last_question = question
-        self._start(prompts.DETAILED if detailed else prompts.SHORT, query=question, question=question)
+        self._start(prompts.DETAILED if detailed else prompts.SHORT, query=question, label=question,
+                    question=question)
 
     def answer_last(self):
         """Hotkey: answer whatever the other side said last, even if it wasn't detected as a question."""
@@ -117,7 +155,7 @@ class Assistant(QObject):
 
     def talking_points(self):
         transcript, _ = self.memory.snapshot()
-        self._start(prompts.TALKING_POINTS, query=transcript[-400:])  # documents about the current topic
+        self._start(prompts.TALKING_POINTS, query=transcript[-400:], label="Talking points")  # documents on the topic
 
     def stop(self):
         self._request += 1
@@ -145,7 +183,7 @@ class Assistant(QObject):
 
     def _config(self):
         config = provider_config(self.settings)
-        if not config["base_url"] or not config["model"] or (config["needs_key"] and not config["key"]):
+        if not _ready(config):
             self._set_status(NOT_SET_UP, "Set up an AI service in Settings > AI service")
             self.suggestion.emit("**Set up an AI service** in Settings > AI service to get answers.", True)
             return None
@@ -170,16 +208,16 @@ class Assistant(QObject):
         return [{"role": "system", "content": prompts.SYSTEM},
                 {"role": "user", "content": f"{context}\n\n{task}"}]
 
-    def _start(self, template: str, query: str = "", **fields):
+    def _start(self, template: str, query: str = "", label: str = "", **fields):
         config = self._config()
         if config is None:
             return
         self._request += 1
         self._set_status(THINKING, f"Asking {config['label']} ({config['model']})...")
-        threading.Thread(target=self._stream, args=(self._request, config, template.format(**fields), query),
-                         daemon=True).start()
+        threading.Thread(target=self._stream, daemon=True,
+                         args=(self._request, config, template.format(**fields), query, label)).start()
 
-    def _stream(self, request_id, config, task, query):
+    def _stream(self, request_id, config, task, query, label):
         text, last_emit = "", 0.0
         try:
             hits = self._search(query)  # on this thread: the first search loads the embedding model
@@ -202,8 +240,10 @@ class Assistant(QObject):
                         self.suggestion.emit(text, False)
                         last_emit = time.monotonic()
             if request_id == self._request:
-                self.suggestion.emit((text or "_(the model returned an empty answer)_") + sources_line(text, hits),
-                                     True)
+                final = (text or "_(the model returned an empty answer)_") + sources_line(text, hits)
+                self.suggestion.emit(final, True)
+                if text:
+                    self.answered.emit(label, final)
                 checked = f" ({len(hits)} document passages checked)" if hits else ""
                 self._set_status(IDLE, f"Answered with {config['model']}{checked}")
         except Exception as e:

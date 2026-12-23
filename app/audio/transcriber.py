@@ -2,6 +2,7 @@
 model is downloaded once."""
 import logging
 import os
+import sys
 
 import numpy as np
 
@@ -16,12 +17,15 @@ AUTO_CHOICES = ("en", "te")
 
 
 def _put_cuda_libs_on_path():
-    try:
-        import nvidia.cublas
-    except ImportError:
-        return
-    bin_dir = os.path.join(list(nvidia.cublas.__path__)[0], "bin")
-    if bin_dir not in os.environ["PATH"]:
+    if getattr(sys, "frozen", False):  # the built app: PyInstaller's nvidia.cublas hook keeps the package layout
+        bin_dir = os.path.join(sys._MEIPASS, "nvidia", "cublas", "bin")
+    else:
+        try:
+            import nvidia.cublas
+        except ImportError:
+            return
+        bin_dir = os.path.join(list(nvidia.cublas.__path__)[0], "bin")
+    if os.path.isdir(bin_dir) and bin_dir not in os.environ["PATH"]:
         # ctranslate2 loads cuBLAS by file name, so os.add_dll_directory is not enough
         os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
 

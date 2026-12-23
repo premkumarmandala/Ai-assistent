@@ -88,7 +88,7 @@ class Overlay(QWidget):
         self.questions.itemClicked.connect(lambda item: self.question_clicked.emit(item.text()))
         self.suggestions = QTextEdit(readOnly=True, placeholderText="Answers appear here when someone asks a "
                                                                     "question (set up an AI service in Settings).")
-        self.notes = QPlainTextEdit(placeholderText="Your notes (kept in memory only until Phase 5).")
+        self.notes = QPlainTextEdit(placeholderText="Your notes (saved with the meeting).")
         actions = QWidget()
         actions_lay = QHBoxLayout(actions)
         actions_lay.setContentsMargins(0, 0, 0, 0)

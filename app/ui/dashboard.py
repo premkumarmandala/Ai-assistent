@@ -2,6 +2,7 @@
 import html
 import logging
 import platform
+import re
 import sys
 import threading
 import time
@@ -11,16 +12,17 @@ from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import Qt, Signal, qVersion
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow,
-                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
+                               QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app.ai import providers
 from app.audio import pipeline
 from app.audio.capture import DEFAULT_DEVICE, LOOPBACK, MIC, NO_DEVICE, list_devices
 from app.audio.transcriber import LANGUAGES, MODELS
+from app.history.store import export, to_markdown
 from app.kb.documents import SUPPORTED
 from app.kb.store import MIN_SCORE
-from app.settings import HOTKEY_LABELS, LOG_DIR, MODELS_DIR
+from app.settings import APP_VERSION, HISTORY_PATH, HOTKEY_LABELS, LOG_DIR, MODELS_DIR
 from app.ui.overlay import AI_TEXT, AUDIO_TEXT, CAPTURE_TEXT
 from app.ui.theme import apply_theme, set_pill
 from app.win.capture_selftest import PASS, run_selftest
@@ -30,7 +32,8 @@ log = logging.getLogger(__name__)
 PAGES = ["Dashboard", "Live Assistant", "Knowledge Base", "Meeting History", "Settings"]
 AI_PRIVACY_NOTICE = (
     "With a cloud provider (Gemini, OpenAI, custom), the recent meeting transcript, your context notes and the "
-    "document passages that match a question are sent to that provider to generate answers. Ollama runs on this "
+    "document passages that match a question are sent to that provider to generate answers; when a meeting ends, "
+    "its whole transcript and your notes are sent to write the summary. Ollama runs on this "
     "computer and keeps everything local. "
     "API keys are stored in Windows Credential Manager, never in the settings file.")
 KB_NOTICE = (
@@ -38,6 +41,11 @@ KB_NOTICE = (
     f"downloaded once to {MODELS_DIR}). When a question is answered, only the few passages that match it are sent "
     "to the AI service with the question. The knowledge base keeps the extracted text, not the files: removing a "
     "document here never deletes the file.")
+HISTORY_NOTICE = (
+    f"Meetings are saved on this computer in {HISTORY_PATH}, unencrypted: anyone who can sign in to your Windows "
+    "account can read them. Writing a summary sends the whole transcript and your notes to the AI service set up "
+    "in Settings (Ollama keeps them on this computer). Saving or transcribing a meeting may need the other "
+    "participants' consent: follow your company's rules and local law.")
 CAPTURE_NOTICE = (
     "Capture exclusion asks Windows (WDA_EXCLUDEFROMCAPTURE) to leave the assistant window out of screen "
     "captures. It is not a security boundary and is not guaranteed: some capture methods, display drivers, "
@@ -96,11 +104,13 @@ class Dashboard(QMainWindow):
     _background_done = Signal(object, object)  # callback, result (or exception) from _in_background
     _kb_progress = Signal(str, int, int)  # message, done, total (0 = unknown) while indexing
 
-    def __init__(self, settings, overlay, live, assistant, kb):
+    def __init__(self, settings, overlay, live, assistant, kb, recorder):
         super().__init__()
         self.settings, self.overlay, self.live, self.assistant, self.kb = settings, overlay, live, assistant, kb
+        self.recorder = recorder
         self._background_done.connect(self._run_callback)  # bound methods: run on the UI thread
         self._kb_progress.connect(self._on_kb_progress)
+        recorder.summary_status.connect(self._on_summary_status)
         self.tray = None  # set by main when a system tray exists
         self._tray_hint_shown = False
         self._overlay_buttons, self._audio_pills, self._audio_labels = [], [], []
@@ -117,6 +127,8 @@ class Dashboard(QMainWindow):
             scroll.setWidget(build())
             self.stack.addWidget(scroll)
         self.sidebar.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.sidebar.currentRowChanged.connect(
+            lambda row: row == PAGES.index("Meeting History") and self._refresh_meetings())
         self.sidebar.setCurrentRow(0)
 
         panel = QFrame(objectName="sidebarPanel")
@@ -125,7 +137,7 @@ class Dashboard(QMainWindow):
         panel_lay.setContentsMargins(0, 0, 0, 8)
         panel_lay.addWidget(QLabel("AI Meeting Assistant", objectName="appTitle"))
         panel_lay.addWidget(self.sidebar)
-        panel_lay.addWidget(_label("  Phase 4 preview", muted=True))
+        panel_lay.addWidget(_label(f"  Version {APP_VERSION}", muted=True))
         root = QWidget()
         root_lay = QHBoxLayout(root)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -232,7 +244,7 @@ class Dashboard(QMainWindow):
         self.start_button.clicked.connect(self.start_listening)
         self.pause_button = QPushButton("Pause")
         self.pause_button.clicked.connect(self.toggle_listening)
-        self.stop_button = QPushButton("Stop")
+        self.stop_button = QPushButton("Stop", toolTip="Stop listening and save the meeting to Meeting History")
         self.stop_button.clicked.connect(self.live.stop)
         for button in (self.start_button, self.pause_button, self.stop_button):
             row.addWidget(button)
@@ -247,9 +259,10 @@ class Dashboard(QMainWindow):
             levels.addRow(label, self.level_bars[kind])
         cl.addLayout(levels)
         cl.addWidget(_label("Use headphones: with speakers, the microphone also hears the meeting and its words "
-                            "appear twice (as You). Transcripts are kept in memory only until Phase 5.", muted=True))
-        new_meeting = QPushButton("New meeting (clear transcript and AI memory)")
-        new_meeting.clicked.connect(self.new_meeting)
+                            "appear twice (as You). The meeting is saved to Meeting History as it happens; Stop "
+                            "ends it (Pause doesn't) and the AI writes its summary.", muted=True))
+        new_meeting = QPushButton("New meeting (save this one and start the next)")
+        new_meeting.clicked.connect(self.end_meeting)
         cl.addWidget(new_meeting, alignment=Qt.AlignLeft)
         lay.addWidget(card)
         card, cl = _card("Assistant window")
@@ -314,9 +327,44 @@ class Dashboard(QMainWindow):
         return page
 
     def _history_page(self):
-        page, lay = _page("Meeting History", "Summaries, decisions, action items and Q&A history of past "
-                                             "meetings. Arrives in Phase 5.")
-        lay.addStretch()
+        page, lay = _page("Meeting History", "Every meeting is saved as it happens: transcript, AI answers and your "
+                                             "notes. When it ends, the AI writes a summary with the decisions and "
+                                             "action items.")
+        card, cl = _card("Meetings")
+        self.history_query = QLineEdit(placeholderText="Search titles, summaries, notes, transcripts and answers")
+        self.history_query.returnPressed.connect(self._refresh_meetings)
+        search = QPushButton("Search")
+        search.clicked.connect(self._refresh_meetings)
+        cl.addWidget(_row(self.history_query, search))
+        self.history_list = QTreeWidget(rootIsDecorated=False, minimumHeight=170,
+                                        selectionMode=QAbstractItemView.ExtendedSelection)
+        self.history_list.setHeaderLabels(["Title", "Date", "Length", "Lines", "Answers"])
+        self.history_list.itemSelectionChanged.connect(self._show_meeting)
+        cl.addWidget(self.history_list)
+        row = QHBoxLayout()
+        for text, slot in (("Summarize", self._summarize_meetings), ("Export...", self._export_meeting),
+                           ("Delete", self._delete_meetings)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        row.addStretch()
+        cl.addLayout(row)
+        self.history_status = _label(muted=True)
+        self.history_status.setTextFormat(Qt.PlainText)  # titles come from the AI
+        cl.addWidget(self.history_status)
+        for key, text in (("history/save", "Save meetings to this computer"),
+                          ("history/auto_summary", "Write a summary with the AI when a meeting ends")):
+            box = QCheckBox(text, checked=self.settings.get(key))
+            box.toggled.connect(lambda on, key=key: self.settings.set(key, on))
+            cl.addWidget(box)
+        cl.addWidget(_label(HISTORY_NOTICE, muted=True))
+        lay.addWidget(card)
+
+        card, cl = _card("Meeting")
+        self.history_view = QTextBrowser(openExternalLinks=True, minimumHeight=440)
+        cl.addWidget(self.history_view)
+        lay.addWidget(card)
+        self._refresh_meetings()
         return page
 
     def _settings_page(self):
@@ -537,6 +585,100 @@ class Dashboard(QMainWindow):
                         f"({used})</span><br>{html.escape(hit.text[:300])}")
         self.kb_results.setText("<br><br>".join(rows))
 
+    # ---------- meeting history ----------
+    def _selected_meetings(self) -> list[int]:
+        return [item.data(0, Qt.UserRole) for item in self.history_list.selectedItems()]
+
+    def _refresh_meetings(self):
+        selected = self._selected_meetings()
+        self.history_list.blockSignals(True)  # one re-render at the end, not one per item
+        self.history_list.clear()
+        for meeting in self.recorder.store.meetings(self.history_query.text()):
+            minutes = round((meeting["ended"] - meeting["started"]) / 60)
+            started = time.strftime("%Y-%m-%d %H:%M", time.localtime(meeting["started"]))
+            item = QTreeWidgetItem([meeting["title"], started, f"{minutes} min", str(meeting["line_count"]),
+                                    str(meeting["answer_count"])])
+            item.setData(0, Qt.UserRole, meeting["id"])
+            self.history_list.addTopLevelItem(item)
+            item.setSelected(meeting["id"] in selected)
+        if self.history_list.topLevelItemCount() and not self.history_list.selectedItems():
+            self.history_list.topLevelItem(0).setSelected(True)  # newest, or the best place to start a search
+        for column in range(self.history_list.columnCount()):
+            self.history_list.resizeColumnToContents(column)
+        self.history_list.blockSignals(False)
+        self._show_meeting()
+
+    def _show_meeting(self):
+        ids = self._selected_meetings()
+        if len(ids) != 1:
+            self.history_view.setMarkdown(f"_{len(ids)} meetings selected._" if ids else (
+                "_No meetings match the search._" if self.history_query.text().strip() else
+                "_No meetings yet. Start listening on the Live Assistant page: the meeting is saved here._"))
+            return
+        meeting = self.recorder.store.get(ids[0])
+        self.history_view.setMarkdown(to_markdown(meeting) if meeting else "")
+        query = self.history_query.text().strip()
+        if query:
+            self.history_view.find(query)  # highlight the first match and scroll to it
+
+    def _summarize_meetings(self):
+        ids = self._selected_meetings()
+        if not ids:
+            self.history_status.setText("Select a meeting first.")
+        for meeting_id in ids:
+            self.recorder.summarize(meeting_id)
+
+    def _on_summary_status(self, meeting_id, message):
+        meeting = self.recorder.store.get(meeting_id)
+        self.history_status.setText(f"{meeting['title'] if meeting else 'Meeting'}: {message}")
+        if self.stack.currentIndex() == PAGES.index("Meeting History"):
+            self._refresh_meetings()
+
+    def _export_meeting(self):
+        ids = self._selected_meetings()
+        if len(ids) != 1:
+            self.history_status.setText("Select one meeting to export.")
+            return
+        meeting = self.recorder.store.get(ids[0])
+        name = re.sub(r'[\\/:*?"<>|]+', " ", meeting["title"]).strip() or "meeting"
+        path, _ = QFileDialog.getSaveFileName(self, "Export meeting", str(Path.home() / "Documents" / f"{name}.pdf"),
+                                              "PDF (*.pdf);;Markdown (*.md)")
+        if not path:
+            return
+        try:
+            export(meeting, path)
+        except Exception as e:
+            log.exception("Export failed")
+            self.history_status.setText(f"Export failed: {e}")
+            return
+        self.history_status.setText(f"Exported to {path}")
+
+    def _delete_meetings(self):
+        ids = self._selected_meetings()
+        if not ids:
+            self.history_status.setText("Select one or more meetings first.")
+            return
+        answer = QMessageBox.question(self, "Delete meetings", f"Delete {len(ids)} meeting(s) with their transcripts, "
+                                      "answers, notes and summaries? This can't be undone.")
+        if answer != QMessageBox.Yes:
+            return
+        self.recorder.delete(ids)
+        self.history_list.clearSelection()
+        self._refresh_meetings()
+        self.history_status.setText(f"Deleted {len(ids)} meeting(s).")
+
+    def end_meeting(self):
+        """Save the meeting (its summary follows in the background) and clear the assistant for the next one."""
+        meeting_id = self.recorder.end(self.overlay.notes.toPlainText())
+        self.assistant.reset()
+        self.overlay.clear_session()
+        if meeting_id is None:
+            return
+        self.overlay.notes.clear()  # saved with the meeting
+        summary = " The AI is writing its summary." if self.settings.get("history/auto_summary") else ""
+        self.overlay.show_suggestion(f"**Meeting saved** to Meeting History in the dashboard.{summary}")
+        self._refresh_meetings()
+
     # ---------- AI service ----------
     def _in_background(self, work, done):
         """Run work() off the UI thread (network calls), then done(result or exception) on the UI thread."""
@@ -636,10 +778,6 @@ class Dashboard(QMainWindow):
         set_pill(self.ai_pill, text.capitalize(), pill_state)
         self.ai_label.setText(message)
 
-    def new_meeting(self):
-        self.overlay.clear_session()
-        self.assistant.reset()
-
     # ---------- listening ----------
     def _audio_args(self):
         devices = {MIC: self.settings.get("audio/mic_device"), LOOPBACK: self.settings.get("audio/loopback_device")}
@@ -665,6 +803,8 @@ class Dashboard(QMainWindow):
         if state != pipeline.LISTENING:
             for bar in self.level_bars.values():
                 bar.setValue(0)
+        if not running and self.recorder.meeting_id is not None:
+            self.end_meeting()  # listening stopped: Stop, an error, or quitting
 
     def on_level(self, kind, value):
         self.level_bars[kind].setValue(int(value * 100))
