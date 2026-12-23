@@ -1,5 +1,7 @@
 # PENDING — read this first, then continue
 
+**2026-12-23: steps 1–4 are done** (installer rebuilt, round trip passed, soak passed, 126 tests passed). Remaining: steps 5–7.
+
 Last updated 2026-12-21 18:47. Work was stopped on request in the middle of Phase 6 (the last phase in the spec).
 
 ## Where things stand

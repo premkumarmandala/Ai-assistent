@@ -339,7 +339,8 @@ $env:SOAK_MINUTES="15"; .venv\Scripts\python.exe -m pytest tests\test_soak.py -s
 - The first full run had 3 failures from desktop interference: the capture probe square was covered, and a hotkey press was disturbed. Both passed on rerun, and so did the second full run. The Phase 1 code wasn't changed.
 - **Soak test, 15 minutes on the GPU:** both sources talking. It kept up with real time, and every line reached the overlay. Memory moved between the same few levels throughout (2.24–2.63 GB committed), with the same baseline at the start and the end. The AI memory stayed under 4,000 words.
   - The run failed its own memory check, which compared two single samples taken at different moments. The check now compares baselines.
-  - A rerun with the fixed check was stopped at 5.5 minutes (memory flat at 2.47 GB, 112 lines). **A full rerun is still pending** (see `PENDING.md`).
+  - **Rerun with the fixed check (2026-12-23), 10 minutes on the GPU: passed.** Memory baseline 2,466 → 2,467 MB (+1 MB), 206 lines, all saved, no falling behind.
+- **Rebuilt installer (2026-12-23):** build self-check all PASS; installer round trip passed again: GPU transcription in the installed app, uninstall refused while running, clean uninstall. Test suite: 126 passed, 2 skipped.
 - **Built app self-check** (in `build.ps1`): all PASS. That includes the capture-exclusion API, audio devices, voice detection, CTranslate2 with cuBLAS on the GPU, PDF export, HTTPS certificates and Credential Manager.
 - **Installer round trip** (silent install into a test folder on D:):
   - installed in 70 s, with a Start menu entry and an uninstall entry;
