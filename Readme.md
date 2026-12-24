@@ -30,6 +30,8 @@ A personal assistant for Windows that sits beside Zoom, Google Meet and Microsof
 - **When a meeting ends, its whole transcript and your notes are sent to the AI service to write the summary** (turn this off on the Meeting History page). Meetings are saved on this laptop only, unencrypted.
 - API keys are stored in **Windows Credential Manager**, never in the settings file, the log or the screen.
 
+**How it works inside:** [illustrated guides for each feature](docs/how-it-works/README.md), written for readers who don't know AI.
+
 ## Requirements
 - Windows 10 version 2004 (build 19041) or later, 64-bit. Developed on Windows 11 build 26300.
 - Optional: an NVIDIA GPU for fast transcription. It was developed on an RTX 3050 Laptop with 4 GB. Without one, the app uses the CPU.
