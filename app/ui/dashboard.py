@@ -23,7 +23,7 @@ from app.history.store import export, to_markdown
 from app.kb.documents import SUPPORTED
 from app.kb.store import MIN_SCORE
 from app.settings import APP_VERSION, HISTORY_PATH, HOTKEY_LABELS, LOG_DIR, MODELS_DIR
-from app.ui.overlay import AI_TEXT, AUDIO_TEXT, CAPTURE_TEXT
+from app.ui.overlay import AI_TEXT, AUDIO_TEXT, CAPTURE_TEXT, SIZES
 from app.ui.theme import apply_theme, set_pill
 from app.win.capture_selftest import PASS, run_selftest
 
@@ -382,6 +382,8 @@ class Dashboard(QMainWindow):
         opacity_row.addWidget(opacity)
         opacity_row.addWidget(self.opacity_value)
         form.addRow("Assistant opacity", opacity_row)
+        form.addRow("Assistant size", _combo({name: f"{label} ({w} x {h})" for name, (label, w, h) in SIZES.items()},
+                                             self.settings.get("overlay/size"), self.overlay.set_size))
 
         on_top = QCheckBox("Keep the assistant above other windows",
                            checked=self.settings.get("overlay/always_on_top"))
@@ -451,6 +453,9 @@ class Dashboard(QMainWindow):
         auto = QCheckBox("Answer detected questions automatically", checked=self.settings.get("ai/auto_answer"))
         auto.toggled.connect(lambda on: self.settings.set("ai/auto_answer", on))
         form.addRow("", auto)
+        form.addRow("Answer questions from", _combo({"both": "Meeting and me", "meeting": "Meeting only"},
+                                                    self.settings.get("ai/answer_from"),
+                                                    lambda value: self.settings.set("ai/answer_from", value)))
         form.addRow("Answer length", _combo({"short": "Short (2-4 points to say)", "detailed": "Detailed"},
                                             self.settings.get("ai/answer_length"),
                                             lambda value: self.settings.set("ai/answer_length", value)))

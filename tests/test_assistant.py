@@ -61,10 +61,10 @@ def test_question_is_answered_automatically_with_streaming(app, tmp_path, fake):
 
 
 def test_statements_partials_own_questions_and_duplicates(app, tmp_path, fake):
-    assistant, events = _make(tmp_path, fake)
+    assistant, events = _make(tmp_path, fake, **{"ai/answer_from": "meeting"})
     assistant.on_transcript("Meeting", "We deployed it on Kubernetes last week.", True)
     assistant.on_transcript("Meeting", "How does the", False)  # preview, not final
-    assistant.on_transcript("You", "What do you think about the timeline?", True)  # my own question
+    assistant.on_transcript("You", "What do you think about the timeline?", True)  # my own question: "Meeting only"
     assistant.on_transcript("Meeting", QUESTION, True)
     assistant.on_transcript("Meeting", QUESTION, True)  # repeated within 60 s
     _wait(app, lambda: events["done"], timeout=10)
@@ -200,3 +200,39 @@ def test_sources_line_ignores_numbers_that_are_not_passages():
     assert sources_line("fact [2], again [2], and [1]; bogus [7] [0]", HITS) == \
         "\n\n**Sources:** [1] design.docx · [2] faq.pdf, page 2"
     assert sources_line("no citations here", HITS) == "" and sources_line("fact [1]", []) == ""
+
+
+def test_typed_questions_remember_a_few_short_exchanges(app, tmp_path, fake):
+    fake.reply = "x" * 1000
+    assistant, events = _make(tmp_path, fake)
+    for n in range(5):
+        assistant.ask(f"Typed question {n}?")
+        _wait(app, lambda: len(events["answered"]) == n + 1, timeout=10)
+    messages = fake.requests[-1]["messages"]
+    earlier = messages[1:-1]  # between the system prompt and the current question
+    assert [m["content"] for m in earlier if m["role"] == "user"] == [f"Typed question {n}?" for n in (1, 2, 3)]
+    assert all(len(m["content"]) == 400 for m in earlier if m["role"] == "assistant")
+    assert events["questions"][-1] == "Typed question 4?"
+    assistant.on_transcript("Meeting", QUESTION, True)  # spoken questions don't send the chat history
+    _wait(app, lambda: len(fake.requests) == 6, timeout=10)
+    assert len(fake.requests[-1]["messages"]) == 2
+    assistant.reset()
+    assistant.ask("After a new meeting?")
+    _wait(app, lambda: len(fake.requests) == 7, timeout=10)
+    assert len(fake.requests[-1]["messages"]) == 2
+
+
+def test_answers_my_own_questions_unless_meeting_only(app, tmp_path, fake):
+    assistant, events = _make(tmp_path, fake)
+    assistant.on_transcript("You", "How should we split the database migration?", True)
+    assert events["questions"] == ["How should we split the database migration?"]
+    assistant.settings.set("ai/answer_from", "meeting")
+    assistant.on_transcript("You", "Which region should we deploy to first?", True)
+    assert len(events["questions"]) == 1
+
+
+def test_question_heard_by_both_sources_is_answered_once(app, tmp_path, fake):
+    assistant, events = _make(tmp_path, fake)
+    assistant.on_transcript("Meeting", "How do you handle retries in the payment service?", True)
+    assistant.on_transcript("You", "How do you handle retries in the payments service?", True)  # mic echo
+    assert len(events["questions"]) == 1

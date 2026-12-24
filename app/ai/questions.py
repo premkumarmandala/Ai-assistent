@@ -20,6 +20,10 @@ _ENGLISH = re.compile(
 TELUGU = ("ఏమిటి", "ఏంటి", "ఎందుకు", "ఎలా", "ఎప్పుడు", "ఎక్కడ", "ఎవరు", "ఏది", "ఎన్ని", "ఎంత")
 
 
+# "I'll send it tonight, okay?": the "?" belongs to the tag, not to a real question
+_TAG = re.compile(r",\s*(?:huh|right|okay|ok|yeah|no|isn't it|you know)$")
+
+
 def is_question(text: str) -> bool:
     text = text.strip()
     core = text.lower().strip(" .!?,;:\"'")
@@ -27,6 +31,7 @@ def is_question(text: str) -> bool:
         return False
     if any(word in text for word in TELUGU):
         return True
-    if len(core.split()) < 3:  # "Really?", "Why not?"
+    untagged = _TAG.sub("", core)
+    if len(untagged.split()) < 3:  # "Really?", "Why not?"
         return False
-    return text.endswith(("?", "？")) or bool(_ENGLISH.match(core))
+    return (untagged == core and text.endswith(("?", "？"))) or bool(_ENGLISH.match(untagged))

@@ -87,9 +87,10 @@ py -3.12 -m venv .venv
 | Ctrl+Alt+P | Compact presentation mode (only AI suggestions) |
 | Ctrl+Alt+D | Show the dashboard |
 | Ctrl+Alt+X | Toggle capture exclusion (useful when testing in a live share) |
-| Ctrl+Alt+A | Answer the last thing the meeting said (when a question was missed) |
+| Ctrl+Alt+A | Answer the last thing said (when a question was missed) |
 | Ctrl+Alt+E | More detail on the last answer |
 | Ctrl+Alt+T | Talking points for the current topic |
+| Ctrl+Alt+Q | Type a question (puts the cursor in the chat box) |
 
 You can change them under **Settings → Global keyboard shortcuts**. Each one shows **Active** or **Not active**. A shortcut is not active when another app already uses it; hover over the status to see why.
 On the development machine, Ctrl+Alt+M and Ctrl+Alt+S were already taken by other apps.
@@ -174,11 +175,12 @@ Go to **Settings → AI service**:
 - To remove a key, click **Delete key**. You can also open Windows **Credential Manager → Windows Credentials** and remove the `AIMeetingAssistant` entries.
 
 ### How it works
-- **Question detection** runs instantly on the laptop, with no AI call, on final **Meeting** lines. A line counts as a question if:
+- **Question detection** runs instantly on the laptop, with no AI call, on final lines from the meeting and from you. **Settings → AI service → Answer questions from** can be set to **Meeting only**. A line counts as a question if:
   - it ends in "?";
   - it starts like a question or request ("what / how / why / can you / could you / explain / tell me / walk me through…"); or
   - it contains a Telugu question word (ఏమిటి, ఎందుకు, ఎలా, ఎప్పుడు, ఎక్కడ, ఎవరు…).
-  - The same question within 60 s is ignored. Your own ("You") lines are never answered.
+  - A "?" that belongs to a tag ("…, right?", "…, okay?", "…, huh?") doesn't count.
+  - The same question within 60 s is ignored, and so is the same question heard by the microphone through your speakers within 4 s (answered once, not twice).
 - **Answers stream** into **AI Suggestions**:
   - **Short** (default): 2–4 points to say, ending with **"You could ask:"** follow-up questions.
   - Answers are in the question's language (English or Telugu). The AI is told to say when it is unsure rather than invent facts.
@@ -187,8 +189,10 @@ Go to **Settings → AI service**:
   - **More detail** (Ctrl+Alt+E): a longer, structured answer, with an example or code for technical questions.
   - **Talking points** (Ctrl+Alt+T): 3–5 points on the current topic, plus questions you may be asked.
   - **Stop**: stops the current answer.
+- **Chat box:** type a question under AI Suggestions and press Enter (or press Ctrl+Alt+Q to jump there). It's answered with the meeting transcript and your documents. Follow-ups such as "give an example" work: the last 3 typed questions and the start of their answers (400 characters each) are sent along, so they cost only a few hundred tokens. Typed questions and answers are saved with the meeting.
 - **Clicking** a question in **Detected questions** answers it again.
-- **Ctrl+Alt+A** answers the last Meeting line, even if it wasn't detected as a question.
+- **Ctrl+Alt+A** answers the last line said, even if it wasn't detected as a question.
+- **Speed:** Gemini "thinks" before answering (about 3 s per answer measured with 2.5 Flash). The app turns that off for Gemini 2.5 Flash and lowers it for other Gemini models, which also saves tokens. If a model refuses the setting, the question is asked again without it.
 - Turn off **Answer detected questions automatically** to answer only when you click or press a hotkey. **Answer length** sets the default format.
 - **Conversation memory:**
   - The last ~2,500 words are sent word for word.
@@ -230,7 +234,7 @@ Go to **Settings → AI service**:
   Knowledge Base and Meeting History are placeholders until Phases 4 and 5.
 - **Floating assistant:**
   - Frameless and always on top (optional), with no taskbar button.
-  - Drag it by the header and resize it from the bottom-right corner.
+  - Drag it by the header and resize it from the bottom-right corner, or pick a size under **Settings → Appearance → Assistant size** (Small 340×560, Medium 400×680, Large 520×820, Extra large 640×960). The size keeps the window's top-right corner and stays on the screen.
   - Opacity is adjustable from 50 to 100%.
   - Position and size are remembered separately for full and compact view.
   - Status pills for assistant, audio and capture.

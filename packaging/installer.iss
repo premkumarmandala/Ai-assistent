@@ -21,6 +21,10 @@ MinVersion=10.0.19041
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 AppMutex=AIMeetingAssistantRunning
+; The app started from the last wizard page inherits Setup's RedirectionGuard, which blocks the symbolic links in the
+; downloaded models folder ("Unable to open file 'model.bin'"). It guards against privilege escalation, and this
+; per-user installer never elevates.
+RedirectionGuard=no
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\AIMeetingAssistant.exe
 UninstallDisplayName=AI Meeting Assistant

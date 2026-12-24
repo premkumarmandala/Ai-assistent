@@ -69,6 +69,26 @@ def make_client(base_url: str, key: str, timeout: float = 30.0) -> openai.OpenAI
                          timeout=timeout)
 
 
+def speed_options(config) -> dict:
+    """Extra request fields that make answers start sooner. Gemini 'thinks' before answering (~3 s measured on
+    2.5 Flash); 2.5 Flash can turn that off, 2.5 Pro and 3.x only lower it. Other providers get nothing extra."""
+    if config["provider"] != "gemini":
+        return {}
+    return {"reasoning_effort": "none" if "2.5-flash" in config["model"] else "low"}
+
+
+def chat(client: openai.OpenAI, config, **kwargs):
+    """chat.completions.create with speed_options; retried once without them if the model rejects them."""
+    options = speed_options(config)
+    try:
+        return client.chat.completions.create(**kwargs, **options)
+    except openai.BadRequestError:
+        if not options:
+            raise
+        log.info("%s rejected %s; asking again without it", config["model"], sorted(options))
+        return client.chat.completions.create(**kwargs)
+
+
 def list_models(base_url: str, key: str) -> list[str]:
     return sorted(m.id.removeprefix("models/") for m in make_client(base_url, key).models.list())
 

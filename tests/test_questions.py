@@ -16,6 +16,7 @@ from app.ai.questions import is_question
     "Have you ever worked with Terraform or Pulumi",
     "ఈ ప్రాజెక్ట్ లో మీ పాత్ర ఏమిటి",  # what was your role in this project
     "మీరు ఈ సమస్యను ఎలా పరిష్కరించారు?",  # how did you solve this problem?
+    "What do you think about the rollout plan, right?",  # a real question with a tag
 ])
 def test_detects_questions(text):
     assert is_question(text)
@@ -33,6 +34,9 @@ def test_detects_questions(text):
     "Why not?",
     "We deployed the service on Kubernetes last week.",
     "Do it after lunch.",
+    "I'm going to put this in a round, huh?",  # tag questions: the "?" belongs to the tag
+    "I will send the deck tonight, okay?",
+    "We moved it to Redis, right?",
 ])
 def test_ignores_statements_and_fillers(text):
     assert not is_question(text)

@@ -3,8 +3,8 @@ import logging
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QPlainTextEdit, QPushButton, QSizeGrip,
-                               QTextEdit, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
+                               QSizeGrip, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from app.ai import assistant
 from app.audio import pipeline
@@ -25,11 +25,14 @@ AI_TEXT = {assistant.IDLE: ("ready", "idle"), assistant.THINKING: ("thinking", "
 MAX_TRANSCRIPT_LINES = 1000  # older lines are dropped to bound memory; full history arrives in Phase 5
 MAX_QUESTIONS = 100
 NORMAL_SIZE, COMPACT_SIZE = (400, 680), (400, 280)
+SIZES = {"small": ("Small", 340, 560), "medium": ("Medium", 400, 680), "large": ("Large", 520, 820),
+         "xlarge": ("Extra large", 640, 960)}  # full-view width, height; compact keeps its height
 
 
 class Overlay(QWidget):
     changed = Signal()  # visibility, mode or capture state changed
     question_clicked = Signal(str)
+    question_typed = Signal(str)
 
     def __init__(self, settings):
         super().__init__(None, self._flags(settings.get("overlay/always_on_top")))
@@ -89,9 +92,16 @@ class Overlay(QWidget):
         self.suggestions = QTextEdit(readOnly=True, placeholderText="Answers appear here when someone asks a "
                                                                     "question (set up an AI service in Settings).")
         self.notes = QPlainTextEdit(placeholderText="Your notes (saved with the meeting).")
+        self.chat_box = QLineEdit(placeholderText="Type a question, press Enter")
+        self.chat_box.returnPressed.connect(self._send_typed)
         actions = QWidget()
-        actions_lay = QHBoxLayout(actions)
+        actions_outer = QVBoxLayout(actions)
+        actions_outer.setContentsMargins(0, 0, 0, 0)
+        actions_outer.setSpacing(4)
+        actions_outer.addWidget(self.chat_box)
+        actions_lay = QHBoxLayout()
         actions_lay.setContentsMargins(0, 0, 0, 0)
+        actions_outer.addLayout(actions_lay)
         self.more_button, self.points_button, self.stop_ai_button = (
             QPushButton(text, objectName="small") for text in ("More detail", "Talking points", "Stop"))
         for button in (self.more_button, self.points_button, self.stop_ai_button):
@@ -106,7 +116,9 @@ class Overlay(QWidget):
 
         grip_row = QHBoxLayout()
         grip_row.addStretch()
-        grip_row.addWidget(QSizeGrip(self))
+        grip = QSizeGrip(self)
+        grip.setToolTip("Drag to resize (or Settings > Assistant size)")
+        grip_row.addWidget(grip)
         lay.addLayout(grip_row)
 
     def _tool_button(self, text, slot, tip=""):
@@ -183,6 +195,20 @@ class Overlay(QWidget):
         if not (blob and self.restoreGeometry(blob)):  # restoreGeometry keeps it on a connected screen
             self.reset_position()
 
+    def set_size(self, name: str):
+        """Settings > Assistant size: keeps the top-right corner in place and the window on its screen."""
+        self.settings.set("overlay/size", name)
+        _, width, height = SIZES.get(name, SIZES["medium"])
+        if self.compact:
+            height = self.height()
+        area = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        width, height = min(width, area.width()), min(height, area.height())
+        right, top = self.geometry().right(), self.geometry().top()
+        left = max(area.left(), min(right - width + 1, area.right() - width + 1))
+        top = max(area.top(), min(top, area.bottom() - height + 1))
+        self.setGeometry(left, top, width, height)
+        self.save_geometry()
+
     def reset_position(self):
         area = QGuiApplication.primaryScreen().availableGeometry()
         w, h = COMPACT_SIZE if self.compact else NORMAL_SIZE
@@ -213,6 +239,19 @@ class Overlay(QWidget):
 
     def show_suggestion(self, markdown: str, _done: bool = True):
         self.suggestions.setMarkdown(markdown)
+
+    def _send_typed(self):
+        text = self.chat_box.text().strip()
+        if text:
+            self.chat_box.clear()
+            self.question_typed.emit(text)
+
+    def focus_chat(self):
+        """Hotkey: bring up the window and put the cursor in the chat box (typing needs the window active)."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.chat_box.setFocus()
 
     def show_ai_status(self, state: str, message: str):
         text, pill_state = AI_TEXT[state]

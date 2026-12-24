@@ -25,6 +25,7 @@ HOTKEY_LABELS = {
     "hotkeys/answer_last": "Answer the last thing said",
     "hotkeys/more_detail": "More detail on the last answer",
     "hotkeys/talking_points": "Talking points for the current topic",
+    "hotkeys/focus_chat": "Type a question",
 }
 
 DEFAULTS = {
@@ -33,6 +34,7 @@ DEFAULTS = {
     "overlay/always_on_top": True,
     "overlay/capture_exclusion": True,
     "overlay/compact": False,
+    "overlay/size": "medium",
     "hotkeys/toggle_overlay": "Ctrl+Alt+H",
     "hotkeys/toggle_compact": "Ctrl+Alt+P",  # Ctrl+Alt+M was taken by another app on the dev machine
     "hotkeys/show_dashboard": "Ctrl+Alt+D",
@@ -45,9 +47,11 @@ DEFAULTS = {
     "hotkeys/answer_last": "Ctrl+Alt+A",
     "hotkeys/more_detail": "Ctrl+Alt+E",
     "hotkeys/talking_points": "Ctrl+Alt+T",
+    "hotkeys/focus_chat": "Ctrl+Alt+Q",
     "ai/provider": "gemini",  # per-provider base_url / model live under ai/<provider>/...; keys in Credential Manager
     "ai/context": "",
     "ai/auto_answer": True,
+    "ai/answer_from": "both",  # or "meeting": only the other participants' questions
     "ai/answer_length": "short",
     "kb/use_in_answers": True,
     "history/save": True,

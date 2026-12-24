@@ -98,3 +98,24 @@ def test_unreachable_server_is_readable():
     with pytest.raises(Exception) as info:
         providers.test_connection("http://127.0.0.1:9/v1", "", "x")  # port 9: nothing listens
     assert "Can't reach 127.0.0.1" in providers.friendly_error(info.value, "http://127.0.0.1:9/v1")
+
+
+def _config(provider, model, base_url="https://example.invalid/v1"):
+    return {"provider": provider, "model": model, "base_url": base_url, "key": ""}
+
+
+def test_speed_options_turn_off_gemini_thinking_only():
+    assert providers.speed_options(_config("gemini", "gemini-2.5-flash")) == {"reasoning_effort": "none"}
+    assert providers.speed_options(_config("gemini", "gemini-2.5-flash-lite")) == {"reasoning_effort": "none"}
+    assert providers.speed_options(_config("gemini", "gemini-2.5-pro")) == {"reasoning_effort": "low"}
+    assert providers.speed_options(_config("openai", "gpt-4o-mini")) == {}
+    assert providers.speed_options(_config("custom", "anything")) == {}
+
+
+def test_chat_retries_without_speed_options_when_rejected(fake):
+    config = _config("gemini", "gemini-2.5-flash", fake.base_url)  # the fake server stands in for Gemini
+    fake.fail = [400]
+    reply = providers.chat(providers.make_client(fake.base_url, ""), config, model=config["model"],
+                           messages=[{"role": "user", "content": "hi"}])
+    assert reply.choices[0].message.content == fake.reply
+    assert fake.requests[0]["reasoning_effort"] == "none" and "reasoning_effort" not in fake.requests[1]

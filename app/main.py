@@ -90,6 +90,7 @@ def main():
     overlay.more_button.clicked.connect(assistant.more_detail)
     overlay.points_button.clicked.connect(assistant.talking_points)
     overlay.stop_ai_button.clicked.connect(assistant.stop)
+    overlay.question_typed.connect(assistant.ask)
     recorder = MeetingRecorder(MeetingStore(HISTORY_PATH), settings)
     live.transcript.connect(recorder.on_transcript)
     assistant.answered.connect(recorder.on_answer)
@@ -106,6 +107,7 @@ def main():
         "hotkeys/answer_last": assistant.answer_last,
         "hotkeys/more_detail": assistant.more_detail,
         "hotkeys/talking_points": assistant.talking_points,
+        "hotkeys/focus_chat": overlay.focus_chat,
     }
 
     def register_hotkeys():

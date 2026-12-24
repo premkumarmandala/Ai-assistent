@@ -7,11 +7,12 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 
 from PySide6.QtCore import QObject, Signal
 
 from app.ai import prompts
-from app.ai.providers import friendly_error, make_client, provider_config
+from app.ai.providers import chat, friendly_error, make_client, provider_config
 from app.ai.questions import is_question
 
 log = logging.getLogger(__name__)
@@ -23,6 +24,8 @@ DUPLICATE_SECONDS = 60
 UI_UPDATE_SECONDS = 0.1  # throttle Markdown re-rendering while streaming
 NOTES_MAX_WORDS = 20000  # about 2.5 hours of talk
 NOTES_TIMEOUT = 120  # seconds: writing up a whole meeting takes longer than an answer
+CHAT_TURNS, CHAT_ANSWER_CHARS = 3, 400  # typed follow-ups see this much history: a few hundred tokens at most
+ECHO_SECONDS = 4  # the mic hears the meeting through laptop speakers: same question from both sources
 CITATION = re.compile(r"\[(\d+)\]")
 
 
@@ -53,8 +56,8 @@ def write_meeting_notes(settings, transcript: str, notes: str) -> tuple[str, str
     prompt = prompts.MEETING_NOTES.format(notes=notes.strip() or "(none)",
                                           transcript="\n".join(lines) or "(nothing was transcribed)")
     try:
-        reply = make_client(config["base_url"], config["key"], timeout=NOTES_TIMEOUT).chat.completions.create(
-            model=config["model"], messages=[{"role": "user", "content": prompt}])
+        reply = chat(make_client(config["base_url"], config["key"], timeout=NOTES_TIMEOUT), config,
+                     model=config["model"], messages=[{"role": "user", "content": prompt}])
     except Exception as e:
         raise RuntimeError(friendly_error(e, config["base_url"])) from e
     text = (reply.choices[0].message.content or "").strip()
@@ -116,8 +119,10 @@ class Assistant(QObject):
         self.memory = Memory()
         self.state = IDLE
         self._request = 0  # id of the request allowed to stream; bumping it cancels older ones
-        self._last_question = self._last_meeting_line = ""
+        self._last_question = self._last_line = ""
         self._seen = {}  # normalised question -> time asked
+        self._last_detected = ("", 0.0)  # speaker, time: for the echo check
+        self._chat = deque(maxlen=CHAT_TURNS)  # (question, start of answer) of typed questions
         self._summarizing = False
 
     # ---------- inputs (UI thread) ----------
@@ -126,28 +131,35 @@ class Assistant(QObject):
             return
         self.memory.add(f"{speaker}: {text}")
         self._maybe_summarize()
-        if speaker != "Meeting":
+        if speaker != "Meeting" and self.settings.get("ai/answer_from") != "both":
             return
-        self._last_meeting_line = text
-        if is_question(text) and not self._recently_seen(text):
+        self._last_line = text
+        if is_question(text) and not self._recently_seen(text) and not self._echo(speaker):
             self.question_detected.emit(text)
             if self.settings.get("ai/auto_answer"):
                 self.answer(text)
 
-    def answer(self, question: str, detailed: bool | None = None):
+    def answer(self, question: str, detailed: bool | None = None, typed: bool = False):
         if detailed is None:
             detailed = self.settings.get("ai/answer_length") == "detailed"
         self._last_question = question
         self._start(prompts.DETAILED if detailed else prompts.SHORT, query=question, label=question,
-                    question=question)
+                    history=list(self._chat) if typed else None, question=question)
+
+    def ask(self, question: str):
+        """A question typed in the chat box: answered with the last few typed exchanges, for follow-ups."""
+        question = question.strip()
+        if question:
+            self.question_detected.emit(question)
+            self.answer(question, typed=True)
 
     def answer_last(self):
         """Hotkey: answer whatever the other side said last, even if it wasn't detected as a question."""
-        if self._last_meeting_line:
-            self.question_detected.emit(self._last_meeting_line)
-            self.answer(self._last_meeting_line)
+        if self._last_line:
+            self.question_detected.emit(self._last_line)
+            self.answer(self._last_line)
         else:
-            self._set_status(IDLE, "Nothing has been said by the meeting yet")
+            self._set_status(IDLE, "Nothing has been said yet")
 
     def more_detail(self):
         if self._last_question:
@@ -166,7 +178,9 @@ class Assistant(QObject):
         self.stop()
         self.memory.reset()
         self._seen.clear()
-        self._last_question = self._last_meeting_line = ""
+        self._chat.clear()
+        self._last_detected = ("", 0.0)
+        self._last_question = self._last_line = ""
 
     # ---------- internals ----------
     def _set_status(self, state, message):
@@ -180,6 +194,14 @@ class Assistant(QObject):
         seen = key in self._seen
         self._seen[key] = now
         return seen
+
+    def _echo(self, speaker) -> bool:
+        """A question right after one from the other source is most likely the same one heard twice."""
+        now, (last_speaker, last_time) = time.monotonic(), self._last_detected
+        if last_speaker and last_speaker != speaker and now - last_time < ECHO_SECONDS:
+            return True
+        self._last_detected = (speaker, now)
+        return False
 
     def _config(self):
         config = provider_config(self.settings)
@@ -198,34 +220,36 @@ class Assistant(QObject):
             log.warning("Document search failed: %s", e)
             return []
 
-    def _messages(self, task: str, hits=()) -> list[dict]:
+    def _messages(self, task: str, hits=(), history=None) -> list[dict]:
         transcript, summary = self.memory.snapshot()
         documents = prompts.DOCUMENTS.format(passages="\n".join(
             f"[{n}] ({hit.source}) {hit.text}" for n, hit in enumerate(hits, 1))) if hits else ""
         context = prompts.CONTEXT.format(context=(self.settings.get("ai/context") or "").strip() or "(not provided)",
                                          summary=summary or "(none yet)", transcript=transcript or "(nothing yet)",
                                          documents=documents)
-        return [{"role": "system", "content": prompts.SYSTEM},
+        earlier = [{"role": role, "content": text} for question, answer in history or ()
+                   for role, text in (("user", question), ("assistant", answer))]
+        return [{"role": "system", "content": prompts.SYSTEM}, *earlier,
                 {"role": "user", "content": f"{context}\n\n{task}"}]
 
-    def _start(self, template: str, query: str = "", label: str = "", **fields):
+    def _start(self, template: str, query: str = "", label: str = "", history=None, **fields):
         config = self._config()
         if config is None:
             return
         self._request += 1
         self._set_status(THINKING, f"Asking {config['label']} ({config['model']})...")
         threading.Thread(target=self._stream, daemon=True,
-                         args=(self._request, config, template.format(**fields), query, label)).start()
+                         args=(self._request, config, template.format(**fields), query, label, history)).start()
 
-    def _stream(self, request_id, config, task, query, label):
+    def _stream(self, request_id, config, task, query, label, history=None):
         text, last_emit = "", 0.0
         try:
             hits = self._search(query)  # on this thread: the first search loads the embedding model
             if request_id != self._request:
                 return
-            messages = self._messages(task, hits)
-            stream = make_client(config["base_url"], config["key"]).chat.completions.create(
-                model=config["model"], messages=messages, stream=True)
+            messages = self._messages(task, hits, history)
+            stream = chat(make_client(config["base_url"], config["key"]), config,
+                          model=config["model"], messages=messages, stream=True)
             with stream:  # closing it on cancel stops the download
                 for chunk in stream:
                     if request_id != self._request:
@@ -244,6 +268,8 @@ class Assistant(QObject):
                 self.suggestion.emit(final, True)
                 if text:
                     self.answered.emit(label, final)
+                    if history is not None:  # a typed question: remember it for follow-ups
+                        self._chat.append((label, text[:CHAT_ANSWER_CHARS]))
                 checked = f" ({len(hits)} document passages checked)" if hits else ""
                 self._set_status(IDLE, f"Answered with {config['model']}{checked}")
         except Exception as e:
@@ -270,8 +296,8 @@ class Assistant(QObject):
         try:
             _, summary = self.memory.snapshot()
             prompt = prompts.SUMMARY.format(summary=summary or "(empty)", transcript="\n".join(old_lines))
-            reply = make_client(config["base_url"], config["key"]).chat.completions.create(
-                model=config["model"], messages=[{"role": "user", "content": prompt}])
+            reply = chat(make_client(config["base_url"], config["key"]), config,
+                         model=config["model"], messages=[{"role": "user", "content": prompt}])
             self.memory.set_summary((reply.choices[0].message.content or "").strip())
         except Exception as e:
             log.warning("Meeting summary update failed: %s", friendly_error(e, config["base_url"]))
